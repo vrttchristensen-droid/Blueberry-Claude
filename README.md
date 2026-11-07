@@ -13,7 +13,7 @@ server ──pushes "capture" over the camera's open WebSocket──▶ camera b
 server: starts reading each photo the moment it arrives (all 4 in parallel)
         3 agree → answer immediately   |   3-way agreement impossible → retake
                                    │
-button board ──GET /job/{id} (polling)──▶ gets result → vibrates → job closed
+server ──pushes the result over the button board's open WebSocket──▶ vibrates → job closed
 ```
 
 ## Setup
@@ -27,6 +27,7 @@ button board ──GET /job/{id} (polling)──▶ gets result → vibrates →
    for 24/7.
 
 Optional env vars: `CLAUDE_MODEL`, `JOB_TIMEOUT_S` (90), `RESULT_HOLD_S` (120).
+The model is asked to reply with only the letter (or UNCLEAR), which keeps each read short.
 `CLAUDE_MODEL=claude-haiku-5-5` reads photos noticeably faster but is less accurate on hard
 questions; the default is `claude-sonnet-5-5`. Render's logs show `image read in X s` for each
 photo and `job ... done in X s` for the whole job, so you can compare.
@@ -48,6 +49,13 @@ The camera board reads its chip temperature (approximate) every 2 s and prints i
 type **T** to print it now. Above 70 °C live view is switched off and refused. Above 80 °C new jobs
 are refused (the button gives the retake buzz, server log reason "too hot") until it cools below
 70 °C. Thresholds are `TEMP_WARN_C`, `TEMP_STOP_C`, `TEMP_RESUME_C` near the top of the sketch.
+
+### Button board battery
+The button board keeps one WebSocket open to the server (`/button/ws`): a press goes up it and the
+result is pushed back the moment it's ready, with no polling. It runs the CPU at 80 MHz and Wi-Fi in
+max power-save while idle. The orange LED blinks once every 10 s on battery. If the WebSocket is
+down, a press falls back to `POST /button` + polling. Needs the **WebSockets** library by Markus Sattler.
+Opening the service URL shows `button_connected: true` when it's up.
 
 ### Button board
 Wiring and libraries are at the top of `button_board/button_board.ino`. Set Wi-Fi, `SERVER`,

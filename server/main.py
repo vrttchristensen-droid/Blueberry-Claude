@@ -3,17 +3,18 @@ Render server for the button -> camera -> vision -> haptic proof of concept.
 
 Flow
   0. Camera board  WS   /camera/ws   -> stays connected; server pushes jobs down it
-  1. Button board  POST /button      -> creates the single active job (409 if one exists,
-                                        503 if the camera isn't connected) and sends
-                                        {"cmd":"capture","job_id":...} to the camera
+     Button board  WS   /button/ws   -> stays connected; results are pushed down it
+  1. Button board  sends {"event":"press"} -> server creates the single active job, answers
+                   accepted / busy / camera_offline, and sends {"cmd":"capture",...} to the camera
+                   (POST /button still works as a fallback)
   2. Camera board  sends each of its best 4 photos over the same WebSocket as a binary
                    message: [1 byte rank][10 bytes job id][JPEG]. Each photo is sent to the
                    vision model the moment it arrives, so all 4 are read at the same time.
   3. Camera board  sends {"event":"submit","job_id":...,"count":N} when it's done sending.
   4. The answer is decided as soon as 3 reads agree (no waiting for the 4th), or as soon
      as 3-way agreement has become impossible (retake).
-  5. Button board  GET  /job/{id}    -> polls; when status == "done" it gets the result
-                                        and the job is closed (button accepted again)
+  5. The result is pushed to the button board as {"event":"result",...} and the job closes.
+     (If the button isn't connected, GET /job/{id} returns it and closes the job instead.)
 
 The older HTTP upload endpoints (/camera/{id}/image|submit|fail) still work.
 Only one job exists at a time. Run with ONE worker: state is in memory.
@@ -56,16 +57,19 @@ PROMPT = """This photo shows one or more multiple-choice questions on paper or a
 4. Report the answer as a letter by POSITION: first option = A, second = B, and so on,
    even if the options are labeled 1/2/3/4, a/b/c/d, or not labeled at all.
 5. If the chosen question or its options are too blurry, cut off, or obscured to read
-   with confidence, answer "UNCLEAR". Do not guess.
+   with confidence, answer UNCLEAR. Do not guess.
 
-Respond with ONLY this JSON, nothing else:
-{"selected_by": "finger" or "top", "question_summary": "<10 words or fewer>", "answer": "A"|"B"|"C"|"D"|"E"|"F"|"G"|"H"|"UNCLEAR"}"""
+Reply with ONLY the single letter (A, B, C, D, E, F, G or H) or the word UNCLEAR.
+No other words, punctuation or explanation."""
+ANSWER_RE = re.compile(r"\b(UNCLEAR|[A-H])\b")
 
 client = AsyncAnthropic()  # reads ANTHROPIC_API_KEY
 app = FastAPI()
 lock = asyncio.Lock()
 job: dict | None = None             # the single active job
 camera_ws: WebSocket | None = None  # the camera board's live connection
+button_ws: WebSocket | None = None  # the button board's live connection (results are pushed down it)
+_bg: set = set()                    # keep references to small background tasks
 
 
 # ---------------------------------------------------------------- helpers
@@ -96,6 +100,63 @@ def _finish_locked(outcome: str, reason: str | None = None, answer: str | None =
         },
     )
     log.info("job %s done in %.1f s: %s", job["id"], job["done_at"] - job["created"], job["result"])
+    _spawn(_push_result(job["id"]))   # send it to the button board right away if it's connected
+
+
+def _spawn(coro) -> None:
+    t = asyncio.create_task(coro)
+    _bg.add(t)
+    t.add_done_callback(_bg.discard)
+
+
+async def _push_result(job_id: str) -> None:
+    """Deliver a finished result over the button board's open connection, then close the job.
+    If the button board isn't connected, the result waits for GET /job/{id} (or a reconnect)."""
+    global job
+    async with lock:
+        ws = button_ws
+        if ws is None or job is None or job["id"] != job_id or job["status"] != "done":
+            return
+        out = {"event": "result", "job_id": job_id, "status": "done", **job["result"]}
+        try:
+            await ws.send_json(out)
+        except Exception as e:
+            log.warning("could not push result to button: %r", e)
+            return
+        job = None  # closed: button can create new jobs again
+        log.info("job %s result pushed to button; closed", job_id)
+
+
+async def _create_job(battery_pct) -> tuple[int, dict]:
+    """Shared by POST /button and the button WebSocket. Returns (http_status, body)."""
+    global job
+    async with lock:
+        _expire_locked()
+        if job is not None:
+            return 409, {"busy": True, "job_id": job["id"]}
+        ws = camera_ws
+        if ws is None:
+            return 503, {"camera": "offline"}
+        new_id = uuid.uuid4().hex[:10]
+        try:
+            await ws.send_json({"cmd": "capture", "job_id": new_id,
+                                "shots": 8, "keep": IMAGES_EXPECTED})
+        except Exception as e:
+            log.warning("could not reach camera: %r", e)
+            return 503, {"camera": "unreachable"}
+        job = {
+            "id": new_id,
+            "status": "capturing",       # capturing -> done
+            "created": time.time(),
+            "first_image_at": None,
+            "received": set(),           # ranks received
+            "votes": {},                 # rank -> letter / "UNCLEAR"
+            "expected": None,            # set when the camera says it's done sending
+            "tasks": [],
+            "battery_pct": battery_pct,
+        }
+        log.info("job %s created and sent to camera (battery %s%%)", new_id, battery_pct)
+        return 200, {"job_id": new_id}
 
 
 def _expire_locked() -> None:
@@ -140,7 +201,7 @@ async def read_one(jpeg: bytes) -> str:
     t0 = time.time()
     msg = await client.messages.create(
         model=MODEL,
-        max_tokens=200,
+        max_tokens=10,          # the reply is one letter (or UNCLEAR)
         messages=[{
             "role": "user",
             "content": [
@@ -151,19 +212,11 @@ async def read_one(jpeg: bytes) -> str:
             ],
         }],
     )
-    text = "".join(b.text for b in msg.content if b.type == "text")
-    m = re.search(r"\{.*\}", text, re.S)
-    if not m:
-        log.warning("no JSON in model reply: %r", text[:200])
-        return "UNCLEAR"
-    try:
-        data = json.loads(m.group(0))
-    except json.JSONDecodeError:
-        log.warning("bad JSON in model reply: %r", text[:200])
-        return "UNCLEAR"
-    log.info("image read in %.1f s: %s", time.time() - t0, data)
-    ans = str(data.get("answer", "UNCLEAR")).strip().upper()
-    return ans if len(ans) == 1 and ans in VALID else "UNCLEAR"
+    text = "".join(b.text for b in msg.content if b.type == "text").strip()
+    m = ANSWER_RE.search(text.upper())
+    ans = m.group(1) if m else "UNCLEAR"
+    log.info("image read in %.1f s: %r -> %s", time.time() - t0, text[:40], ans)
+    return ans
 
 
 async def analyze_one(job_id: str, rank: int, jpeg: bytes) -> None:
@@ -219,47 +272,71 @@ def _submit_locked(j: dict) -> None:
 async def health():
     async with lock:
         _expire_locked()
-        return {"ok": True, "camera_connected": camera_ws is not None, "model": MODEL,
+        return {"ok": True, "camera_connected": camera_ws is not None,
+                "button_connected": button_ws is not None, "model": MODEL,
                 "active_job": None if job is None else
                 {"id": job["id"], "status": job["status"]}}
 
 
 @app.post("/button")
 async def button(request: Request, x_device_key: str | None = Header(None)):
-    """Button board: create a job and push it to the camera, unless one is already running."""
-    global job
+    """Button board (fallback path): create a job and push it to the camera."""
     check_key(x_device_key)
     try:
         body = await request.json()
     except Exception:
         body = {}
-    async with lock:
-        _expire_locked()
-        if job is not None:
-            raise HTTPException(409, {"busy": True, "job_id": job["id"]})
-        ws = camera_ws
-        if ws is None:
-            raise HTTPException(503, {"camera": "offline"})
-        new_id = uuid.uuid4().hex[:10]
+    status, out = await _create_job(body.get("battery_pct"))
+    if status != 200:
+        raise HTTPException(status, out)
+    return out
+
+
+@app.websocket("/button/ws")
+async def button_socket(ws: WebSocket):
+    """Button board keeps this open. It sends {"event":"press"}; the server answers
+    {"event":"accepted"|"busy"|"camera_offline"} at once and {"event":"result",...} when done."""
+    global button_ws
+    if not DEVICE_KEY or ws.headers.get("x-device-key") != DEVICE_KEY:
+        await ws.close(code=1008)
+        return
+    await ws.accept()
+    old, button_ws = button_ws, ws
+    if old is not None:
         try:
-            await ws.send_json({"cmd": "capture", "job_id": new_id,
-                                "shots": 8, "keep": IMAGES_EXPECTED})
-        except Exception as e:
-            log.warning("could not reach camera: %r", e)
-            raise HTTPException(503, {"camera": "unreachable"})
-        job = {
-            "id": new_id,
-            "status": "capturing",       # capturing -> done
-            "created": time.time(),
-            "first_image_at": None,
-            "received": set(),           # ranks received
-            "votes": {},                 # rank -> letter / "UNCLEAR"
-            "expected": None,            # set when the camera says it's done sending
-            "tasks": [],
-            "battery_pct": body.get("battery_pct"),
-        }
-        log.info("job %s created and sent to camera (battery %s%%)", new_id, job["battery_pct"])
-        return {"job_id": new_id}
+            await old.close()
+        except Exception:
+            pass
+    log.info("button connected")
+    # A result that finished while the button was disconnected is delivered now
+    async with lock:
+        pending = job["id"] if job is not None and job["status"] == "done" else None
+    if pending:
+        _spawn(_push_result(pending))
+    try:
+        while True:
+            text = await ws.receive_text()
+            try:
+                msg = json.loads(text)
+            except json.JSONDecodeError:
+                continue
+            if msg.get("event") != "press":
+                continue
+            status, out = await _create_job(msg.get("battery_pct"))
+            if status == 200:
+                await ws.send_json({"event": "accepted", "job_id": out["job_id"]})
+            elif status == 409:
+                await ws.send_json({"event": "busy", "job_id": out["job_id"]})
+            else:
+                await ws.send_json({"event": "camera_offline"})
+    except WebSocketDisconnect:
+        pass
+    except Exception as e:
+        log.warning("button socket error: %r", e)
+    finally:
+        if button_ws is ws:
+            button_ws = None
+            log.info("button disconnected")
 
 
 async def _handle_ws_bytes(data: bytes) -> None:

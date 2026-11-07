@@ -9,8 +9,15 @@
     Button          -> between D1 and D0 (D0 is driven LOW as the button's ground)
     Motor           -> DRV2605L OUT+/OUT-
 
-  Libraries: Adafruit DRV2605, Adafruit MAX1704X, ArduinoJson (v7)
+  Libraries: Adafruit DRV2605, Adafruit MAX1704X, ArduinoJson (v7), "WebSockets" by Markus Sattler
   Board: "XIAO_ESP32S3"
+
+  Battery saving:
+    - Stays connected to the server over one WebSocket. A press goes up it and the result is
+      pushed back down it the moment it's ready (no repeated secure connections, no polling).
+      If that connection is down, it falls back to the old HTTP request + polling.
+    - CPU at 80 MHz (plenty for this board), Wi-Fi in max power-save while idle.
+    - Orange LED blinks briefly once every 10 s while on battery.
 
   Haptic patterns
     Press accepted      : 1 sharp tick
@@ -27,6 +34,7 @@
 #include <Adafruit_DRV2605.h>
 #include <Adafruit_MAX1704X.h>
 #include <ArduinoJson.h>
+#include <WebSocketsClient.h>
 
 // ------------------------------------------------------------ config
 // Wi-Fi networks in priority order: the first one in range wins. Add or remove lines freely.
@@ -44,18 +52,27 @@ const char* DEVICE_KEY  = "change-me";                          // must match se
 #define MOTOR_IS_LRA false        // true for an LRA (linear) motor, false for ERM (coin/eccentric)
 
 const uint32_t RESULT_TIMEOUT_MS = 100000;  // a bit longer than server JOB_TIMEOUT_S
-const uint32_t POLL_MS           = 500;
+const uint32_t POLL_MS           = 500;     // only used by the HTTP fallback
+const uint32_t ACCEPT_TIMEOUT_MS = 6000;    // wait this long for the server to accept a press
+const uint32_t CPU_MHZ           = 80;      // lowest speed Wi-Fi supports; saves a lot of power
+const uint32_t LED_BLINK_EVERY_MS = 10000;  // battery LED: one short blink this often
+const uint32_t LED_BLINK_ON_MS    = 50;
 const int      ANSWER_REPEATS    = 2;
 const float    LOW_BATT_PCT      = 15.0;
 const uint32_t BATT_PRINT_MS     = 60000;  // battery status line in the Serial Monitor
 const float    CHARGE_RATE_MIN   = 0.5;    // %/hour; above +this = charging, below -this = draining
+
+#define BATT_LED_PIN LED_BUILTIN   // XIAO ESP32-S3 orange user LED: on when LOW
 
 // ------------------------------------------------------------ globals
 Adafruit_DRV2605  drv;
 Adafruit_MAX17048 gauge;
 bool haveGauge = false;
 bool haveHaptic = false;
-WiFiClientSecure tls;
+WiFiClientSecure tls;          // HTTP fallback only
+WebSocketsClient bws;          // the always-open connection to the server
+String wsEvent;                // last event received ("accepted", "busy", "result", ...)
+String wsPayload;              // its full JSON
 
 // ------------------------------------------------------------ haptics
 // Every pattern is driven directly at full strength (real-time mode),
@@ -142,48 +159,134 @@ int httpRequest(const char* method, const String& path, const String& body, Stri
   return code;
 }
 
-// ------------------------------------------------------------ main action
-void handlePress() {
-  if (!ensureWifi()) { hapticError(); return; }
+// ------------------------------------------------------------ server connection
+void onWsEvent(WStype_t type, uint8_t* payload, size_t length) {
+  switch (type) {
+    case WStype_CONNECTED:
+      Serial.println("connected to server");
+      break;
+    case WStype_DISCONNECTED:
+      Serial.println("server connection lost, reconnecting...");
+      break;
+    case WStype_TEXT: {
+      JsonDocument d;
+      if (deserializeJson(d, payload, length)) break;
+      wsPayload = String((const char*)payload, length);
+      wsEvent = String((const char*)(d["event"] | ""));
+      break;
+    }
+    default:
+      break;
+  }
+}
 
-  float pct = haveGauge ? gauge.cellPercent() : -1;
-  String body = "{\"battery_pct\":" + String(pct, 1) + "}";
+// Waits (while servicing the connection) for event a, b or c (b/c may be nullptr). "" on timeout.
+String waitForEvent(const char* a, const char* b, const char* c, uint32_t timeoutMs) {
+  uint32_t t = millis();
+  while (millis() - t < timeoutMs) {
+    bws.loop();
+    if (wsEvent.length()) {
+      if (wsEvent == a || (b && wsEvent == b) || (c && wsEvent == c)) return wsEvent;
+      wsEvent = "";               // something else; ignore it
+    }
+    if (!bws.isConnected()) return "";
+    delay(5);
+  }
+  return "";
+}
+
+// ------------------------------------------------------------ main action
+void playResult(JsonDocument& d) {
+  const char* outcome = d["outcome"] | "error";
+  int index = d["index"] | 0;
+  if (strcmp(outcome, "answer") == 0 && index >= 1) hapticAnswer(index);
+  else if (strcmp(outcome, "retake") == 0)          hapticRetake();
+  else                                              hapticError();
+  if (haveGauge && gauge.cellPercent() < LOW_BATT_PCT) { delay(1000); hapticLowBatt(); }
+}
+
+// HTTP fallback: poll GET /job/<id> until done.
+void pollForResult(const String& id, uint32_t start) {
+  String resp;
+  while (millis() - start < RESULT_TIMEOUT_MS) {
+    delay(POLL_MS);
+    int code = httpRequest("GET", "/job/" + id, "", resp);
+    if (code == 404) { hapticError(); return; }   // job expired / vanished
+    if (code != 200) continue;                    // transient network error: keep polling
+    JsonDocument d;
+    if (deserializeJson(d, resp)) continue;
+    if (strcmp(d["status"] | "", "done") != 0) continue;
+    Serial.printf("result: %s\n", resp.c_str());
+    playResult(d);
+    return;
+  }
+  hapticError();  // local timeout
+}
+
+// Old path, used only when the WebSocket is down.
+void handlePressHttp(const String& body) {
+  Serial.println("(using HTTP fallback)");
   String resp;
   int code = httpRequest("POST", "/button", body, resp);
   Serial.printf("POST /button -> %d %s\n", code, resp.c_str());
-
   if (code == 409) { hapticBusy(); return; }
   if (code != 200) { hapticError(); return; }
-
   JsonDocument doc;
   if (deserializeJson(doc, resp)) { hapticError(); return; }
   String id = doc["job_id"] | "";
   if (!id.length()) { hapticError(); return; }
   hapticAck();
+  pollForResult(id, millis());
+}
 
-  uint32_t start = millis();
-  while (millis() - start < RESULT_TIMEOUT_MS) {
-    delay(POLL_MS);
-    code = httpRequest("GET", "/job/" + id, "", resp);
-    if (code == 404) { hapticError(); return; }   // job expired / vanished
-    if (code != 200) continue;                    // transient network error: keep polling
+void handlePress() {
+  digitalWrite(BATT_LED_PIN, HIGH);   // LED off during a press
+  if (!ensureWifi()) { hapticError(); return; }
+  WiFi.setSleep(WIFI_PS_MIN_MODEM);    // quicker radio while waiting for the answer
 
-    JsonDocument d;
-    if (deserializeJson(d, resp)) continue;
-    const char* status = d["status"] | "";
-    if (strcmp(status, "done") != 0) continue;
+  float pct = haveGauge ? gauge.cellPercent() : -1;
+  String body = "{\"event\":\"press\",\"battery_pct\":" + String(pct, 1) + "}";
 
-    Serial.printf("result: %s\n", resp.c_str());
-    const char* outcome = d["outcome"] | "error";
-    int index = d["index"] | 0;
-    if (strcmp(outcome, "answer") == 0 && index >= 1) hapticAnswer(index);
-    else if (strcmp(outcome, "retake") == 0)          hapticRetake();
-    else                                              hapticError();
+  if (!bws.isConnected()) {
+    handlePressHttp(body);
+  } else {
+    uint32_t start = millis();
+    wsEvent = "";
+    bws.sendTXT(body);
+    String ev = waitForEvent("accepted", "busy", "camera_offline", ACCEPT_TIMEOUT_MS);
+    Serial.printf("press -> %s (%lu ms)\n", ev.length() ? ev.c_str() : "no reply",
+                  (unsigned long)(millis() - start));
 
-    if (haveGauge && gauge.cellPercent() < LOW_BATT_PCT) { delay(1000); hapticLowBatt(); }
-    return;
+    if (ev == "busy") {
+      hapticBusy();
+    } else if (ev == "camera_offline") {
+      Serial.println("camera board is not connected to the server");
+      hapticError();
+    } else if (ev != "accepted") {
+      hapticError();
+    } else {
+      JsonDocument acc;
+      deserializeJson(acc, wsPayload);
+      String id = acc["job_id"] | "";
+      wsEvent = "";
+      hapticAck();
+      String r = waitForEvent("result", nullptr, nullptr, RESULT_TIMEOUT_MS - (millis() - start));
+      if (r == "result") {
+        Serial.printf("result: %s (%lu ms after press)\n", wsPayload.c_str(),
+                      (unsigned long)(millis() - start));
+        JsonDocument d;
+        deserializeJson(d, wsPayload);
+        playResult(d);
+      } else if (!bws.isConnected() && id.length()) {
+        Serial.println("connection dropped while waiting; checking over HTTP");
+        pollForResult(id, start);
+      } else {
+        hapticError();  // timed out
+      }
+    }
+    wsEvent = "";
   }
-  hapticError();  // local timeout
+  WiFi.setSleep(WIFI_PS_MAX_MODEM);    // back to deepest Wi-Fi power save
 }
 
 // ------------------------------------------------------------ battery status
@@ -206,14 +309,23 @@ bool usbPlugged() {
 #endif
 }
 
-// Orange user LED: ON while running on battery (no USB host), OFF on USB.
-#define BATT_LED_PIN LED_BUILTIN   // XIAO ESP32-S3: on when LOW
-
+// Orange user LED: one short blink every LED_BLINK_EVERY_MS while on battery (no USB host),
+// off on USB.
 void updateBatteryLed() {
-  static uint32_t lastCheck = 0;
-  if (lastCheck && millis() - lastCheck < 500) return;
-  lastCheck = millis();
-  digitalWrite(BATT_LED_PIN, usbPlugged() ? HIGH : LOW);
+  static uint32_t lastBlink = 0;
+  static bool on = false;
+  if (usbPlugged()) {
+    if (on) { digitalWrite(BATT_LED_PIN, HIGH); on = false; }
+    return;
+  }
+  if (on && millis() - lastBlink >= LED_BLINK_ON_MS) {
+    digitalWrite(BATT_LED_PIN, HIGH);   // off
+    on = false;
+  } else if (!on && millis() - lastBlink >= LED_BLINK_EVERY_MS) {
+    digitalWrite(BATT_LED_PIN, LOW);    // on
+    on = true;
+    lastBlink = millis();
+  }
 }
 
 void printUsbPower() {
@@ -270,12 +382,25 @@ void setup() {
   haveGauge = gauge.begin();
   if (!haveGauge) Serial.println("MAX17048 not found");
 
+  setCpuFrequencyMhz(CPU_MHZ);   // this board does very little computing
   tls.setInsecure();  // proof of concept: skips certificate check (see README)
   WiFi.mode(WIFI_STA);
   ensureWifi(15000);
-  Serial.printf("WiFi %s, battery %.1f%%\n",
+  WiFi.setSleep(WIFI_PS_MAX_MODEM);   // deepest Wi-Fi power save while idle
+  Serial.printf("WiFi %s, CPU %lu MHz, battery %.1f%%\n",
                 WiFi.status() == WL_CONNECTED ? "up" : "DOWN",
+                (unsigned long)getCpuFrequencyMhz(),
                 haveGauge ? gauge.cellPercent() : -1.0f);
+
+  // Always-open connection to the server (results are pushed down it)
+  String host = String(SERVER);
+  host.replace("https://", "");
+  host.replace("/", "");
+  bws.beginSSL(host.c_str(), 443, "/button/ws");   // proof of concept: no certificate check
+  bws.setExtraHeaders((String("X-Device-Key: ") + DEVICE_KEY).c_str());
+  bws.onEvent(onWsEvent);
+  bws.setReconnectInterval(3000);
+  bws.enableHeartbeat(20000, 5000, 2);   // ping every 20 s; reconnect if 2 pongs are missed
 
   if (haveGauge && gauge.cellPercent() < LOW_BATT_PCT) hapticLowBatt();
   else hapticAck();  // "ready"
@@ -285,7 +410,15 @@ void setup() {
 
 void loop() {
   static int last = HIGH;
-  static uint32_t lastChange = 0;
+  static uint32_t lastChange = 0, lastWifiTry = 0;
+
+  // Reconnect Wi-Fi if it dropped (at most every 5 s, so a dead network doesn't hog the board)
+  if (WiFi.status() != WL_CONNECTED && millis() - lastWifiTry > 5000) {
+    lastWifiTry = millis();
+    if (ensureWifi()) WiFi.setSleep(WIFI_PS_MAX_MODEM);
+  }
+  bws.loop();
+
   int s = digitalRead(BUTTON_PIN);
   if (s != last && millis() - lastChange > 50) {   // 50 ms debounce
     lastChange = millis();
@@ -306,5 +439,5 @@ void loop() {
   }
   checkBattery();
   updateBatteryLed();
-  delay(5);
+  delay(10);   // let the CPU idle between checks
 }
