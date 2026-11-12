@@ -50,6 +50,12 @@ type **T** to print it now. Above 70 °C live view is switched off and refused. 
 are refused (the button gives the retake buzz, server log reason "too hot") until it cools below
 70 °C. Thresholds are `TEMP_WARN_C`, `TEMP_STOP_C`, `TEMP_RESUME_C` near the top of the sketch.
 
+### Button board on a XIAO ESP32-C6 (external antenna)
+`button_board_c6/button_board_c6.ino` is the same button board firmware for a **XIAO ESP32-C6**, using
+the **external antenna** on the U.FL connector. Wiring is identical (same D-pin labels). In the Arduino
+IDE pick board **XIAO_ESP32C6** (esp32 board package 3.0.0 or newer). Plug the antenna in before powering
+it; set `USE_EXTERNAL_ANTENNA` to `false` to use the built-in antenna. The S3 version is unchanged.
+
 ### Button board battery
 The button board keeps one WebSocket open to the server (`/button/ws`): a press goes up it and the
 result is pushed back the moment it's ready, with no polling. It runs the CPU at 80 MHz and Wi-Fi in
