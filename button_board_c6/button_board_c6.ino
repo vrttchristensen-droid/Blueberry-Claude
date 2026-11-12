@@ -324,7 +324,7 @@ bool usbPlugged() {
 #endif
 }
 
-// Orange user LED: one short blink every LED_BLINK_EVERY_MS while on battery (no USB host),
+// User LED: one short blink every LED_BLINK_EVERY_MS while on battery (no USB host),
 // off on USB.
 void updateBatteryLed() {
   static uint32_t lastBlink = 0;
