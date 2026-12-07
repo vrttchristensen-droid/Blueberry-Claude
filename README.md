@@ -50,6 +50,12 @@ type **T** to print it now. Above 70 °C live view is switched off and refused. 
 are refused (the button gives the retake buzz, server log reason "too hot") until it cools below
 70 °C. Thresholds are `TEMP_WARN_C`, `TEMP_STOP_C`, `TEMP_RESUME_C` near the top of the sketch.
 
+### Button board on a XIAO ESP32-S3 without the fuel gauge
+`button_board_s3_nogauge/button_board_s3_nogauge.ino` is the S3 button board firmware with all fuel gauge
+(MAX17048) code removed, so the Adafruit MAX1704X library isn't needed. Wiring is the same minus the
+gauge. Typing **S** shows whether it's on USB or battery. `/button_board` is unchanged and still works
+with or without a gauge.
+
 ### Button board on a XIAO ESP32-C6 (external antenna)
 `button_board_c6/button_board_c6.ino` is the same button board firmware for a **XIAO ESP32-C6**, using
 the **external antenna** on the U.FL connector. Wiring is identical (same D-pin labels). In the Arduino
