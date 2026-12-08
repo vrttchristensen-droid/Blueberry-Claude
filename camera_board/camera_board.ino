@@ -52,6 +52,8 @@ const int      KEEP        = 4;
 const int      MIN_UPLOADS = 3;        // server needs 3/4 agreement anyway
 const uint32_t WARMUP_MS   = 800;      // auto-exposure settle time; raise if photos come out dark
 const uint32_t AF_TIMEOUT_MS = 2500;   // OV5640: max wait for autofocus before shooting anyway
+const int      OV5640_JPEG_QUALITY = 14;  // OV5640 compression: higher = smaller files. If you
+                                          // still see "cam_hal: FB-OVF", raise it (16, 18...).
 const framesize_t FRAME    = FRAMESIZE_QXGA;  // 2048x1536, max for OV3660; still under the AI's no-resize limit (UXGA = 1600x1200 is faster)
 const framesize_t STREAM_FRAME = FRAME;          // live view: same resolution & quality as the photos
 const int      STREAM_MAX_FPS = 12;              // live view frame-rate cap
@@ -143,6 +145,9 @@ bool initCamera(framesize_t size = FRAME) {
     s->set_vflip(s, 1);
     s->set_hmirror(s, 0);
     s->set_saturation(s, -2);       // text doesn't need color
+    // The OV5640's JPEGs are bigger than the OV3660's at the same setting and overflow the
+    // frame buffer ("cam_hal: FB-OVF"). Compress a bit more; raise if FB-OVF still appears.
+    s->set_quality(s, OV5640_JPEG_QUALITY);
     // Load the autofocus program onto the sensor (needed after every camera start)
     uint32_t t = millis();
     ov5640.start(s);
