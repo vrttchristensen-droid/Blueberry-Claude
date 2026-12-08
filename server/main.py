@@ -58,14 +58,28 @@ reads, and treat the page as upright. "Top" below means the top of the page as t
      (the question in the direction the fingertip points, nearest to the tip).
    - If no finger is clearly identifiable, choose the question closest to the TOP of the page.
 3. Read that question and its options, and determine the correct answer.
+   If the question says to select all that apply, choose all that are correct, or otherwise
+   has more than one correct option, determine EVERY correct option.
 4. Report the answer as a letter by POSITION: first option = A, second = B, and so on,
    even if the options are labeled 1/2/3/4, a/b/c/d, or not labeled at all.
+   For a select-all question, report all the correct letters in order, separated by commas.
 5. If the chosen question or its options are too blurry, cut off, or obscured to read
    with confidence, answer UNCLEAR. Do not guess.
 
-Reply with ONLY the single letter (A, B, C, D, E, F, G or H) or the word UNCLEAR.
+Reply with ONLY the letter (for example: B), or for a select-all question the letters
+separated by commas (for example: A,C,D), or the word UNCLEAR.
 No other words, punctuation or explanation."""
-ANSWER_RE = re.compile(r"\b(UNCLEAR|[A-H])\b")
+LETTER_RE = re.compile(r"\b([A-H])\b")
+
+
+def parse_answer(text: str) -> str:
+    """'B' -> 'B'; 'A, C,D' -> 'A,C,D'; anything with UNCLEAR or no letters -> 'UNCLEAR'.
+    Multiple letters are de-duplicated and sorted, so the same set always votes the same."""
+    t = text.upper()
+    if "UNCLEAR" in t:
+        return "UNCLEAR"
+    letters = sorted(set(LETTER_RE.findall(t)))
+    return ",".join(letters) if letters else "UNCLEAR"
 
 client = AsyncAnthropic()  # reads ANTHROPIC_API_KEY
 app = FastAPI()
@@ -92,13 +106,17 @@ def _finish_locked(outcome: str, reason: str | None = None, answer: str | None =
     for t in job["tasks"]:
         if t is not me and not t.done():
             t.cancel()   # result no longer matters; saves time and API cost
+    letters = answer.split(",") if answer else []
     job.update(
         status="done",
         done_at=time.time(),
         result={
             "outcome": outcome,                       # "answer" | "retake" | "error"
-            "answer": answer,                         # "A".."H" or None
-            "index": VALID.index(answer) + 1 if answer else 0,  # 1-based buzz count
+            "answer": answer,                         # "B", or "A,C,D" for select-all, or None
+            "answers": letters,                       # ["A","C","D"]
+            "indices": [VALID.index(x) + 1 for x in letters],  # [1,3,4]: 1-based buzz counts
+            "index": VALID.index(letters[0]) + 1 if letters else 0,  # first one (older firmware)
+            "multi": len(letters) > 1,
             "reason": reason,
             "votes": _votes_list(job),
         },
@@ -201,11 +219,11 @@ def _decide_locked(j: dict) -> None:
 
 
 async def read_one(jpeg: bytes) -> str:
-    """Ask the vision model about one image. Returns a letter or 'UNCLEAR'."""
+    """Ask the vision model about one image. Returns 'B', 'A,C,D' or 'UNCLEAR'."""
     t0 = time.time()
     msg = await client.messages.create(
         model=MODEL,
-        max_tokens=10,          # the reply is one letter (or UNCLEAR)
+        max_tokens=30,          # the reply is a letter, a few letters, or UNCLEAR
         messages=[{
             "role": "user",
             "content": [
@@ -217,8 +235,7 @@ async def read_one(jpeg: bytes) -> str:
         }],
     )
     text = "".join(b.text for b in msg.content if b.type == "text").strip()
-    m = ANSWER_RE.search(text.upper())
-    ans = m.group(1) if m else "UNCLEAR"
+    ans = parse_answer(text)
     log.info("image read in %.1f s: %r -> %s", time.time() - t0, text[:40], ans)
     return ans
 
