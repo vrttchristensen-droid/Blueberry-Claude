@@ -52,10 +52,15 @@ const int      KEEP        = 4;
 const int      MIN_UPLOADS = 3;        // server needs 3/4 agreement anyway
 const uint32_t WARMUP_MS   = 800;      // auto-exposure settle time; raise if photos come out dark
 const uint32_t AF_TIMEOUT_MS = 2500;   // OV5640: max wait for autofocus before shooting anyway
-const int      OV5640_JPEG_QUALITY = 14;  // OV5640 compression: higher = smaller files. If you
-                                          // still see "cam_hal: FB-OVF", raise it (16, 18...).
-const framesize_t FRAME    = FRAMESIZE_QXGA;  // 2048x1536, max for OV3660; still under the AI's no-resize limit (UXGA = 1600x1200 is faster)
-const framesize_t STREAM_FRAME = FRAME;          // live view: same resolution & quality as the photos
+const int      OV5640_JPEG_QUALITY = 12;  // OV5640 compression: higher = smaller files. If you
+                                          // still see "cam_hal: FB-OVF", raise it (14, 16...).
+// Photo size: QXGA 2048x1536 is the largest 4:3 size the AI reads WITHOUT shrinking it
+// (its limit is 2576 px on the long side and 4784 image tokens; QXGA = 4070 tokens).
+const framesize_t FRAME    = FRAMESIZE_QXGA;
+// Memory for each frame is reserved for this (bigger) size when the camera starts, so the
+// QXGA photos always fit. Prevents "cam_hal: FB-OVF". (An OV3660 is capped to its own max.)
+const framesize_t BUFFER_FRAME = FRAMESIZE_QSXGA;   // 2592x1944, the OV5640's full 5 MP
+const framesize_t STREAM_FRAME = FRAMESIZE_VGA;     // live view: 640x480, smooth
 const int      STREAM_MAX_FPS = 12;              // live view frame-rate cap
 
 const uint32_t CPU_FAST_MHZ = 240;     // during a job / live view
@@ -122,8 +127,8 @@ bool initCamera(framesize_t size = FRAME) {
   c.pin_reset = RESET_GPIO_NUM;
   c.xclk_freq_hz = 20000000;
   c.pixel_format = PIXFORMAT_JPEG;
-  c.frame_size   = size;
-  c.jpeg_quality = (size == FRAME) ? 10 : 12;  // lower = better quality, bigger file
+  c.frame_size   = BUFFER_FRAME;   // reserve big frame buffers; the real size is set below
+  c.jpeg_quality = 10;             // lower = better quality, bigger file
   c.fb_count     = 2;
   c.fb_location  = CAMERA_FB_IN_PSRAM;
   c.grab_mode    = CAMERA_GRAB_LATEST;
@@ -132,8 +137,11 @@ bool initCamera(framesize_t size = FRAME) {
   if (err != ESP_OK) { Serial.printf("camera init failed 0x%x\n", err); return false; }
 
   sensor_t* s = esp_camera_sensor_get();
+  s->set_framesize(s, size);       // actual size: photos (QXGA) or live view (VGA)
+  bool small = (size != FRAME);    // live view
   hasAF = false;
   if (s->id.PID == OV3660_PID) {
+    s->set_quality(s, small ? 12 : 10);
     // Check a saved image: if text is upside down or mirrored, change these.
     // Orientation matters: "topmost question" is judged from the image.
     s->set_vflip(s, 1);
@@ -145,9 +153,8 @@ bool initCamera(framesize_t size = FRAME) {
     s->set_vflip(s, 1);
     s->set_hmirror(s, 0);
     s->set_saturation(s, -2);       // text doesn't need color
-    // The OV5640's JPEGs are bigger than the OV3660's at the same setting and overflow the
-    // frame buffer ("cam_hal: FB-OVF"). Compress a bit more; raise if FB-OVF still appears.
-    s->set_quality(s, OV5640_JPEG_QUALITY);
+    // The OV5640's JPEGs are bigger than the OV3660's at the same setting; compress a little more.
+    s->set_quality(s, small ? 14 : OV5640_JPEG_QUALITY);
     // Load the autofocus program onto the sensor (needed after every camera start)
     uint32_t t = millis();
     ov5640.start(s);
@@ -201,7 +208,7 @@ volatile bool streaming = false;   // live view mode on
 volatile bool camOn = false;       // camera running in live-view resolution
 SemaphoreHandle_t camLock;         // guards camera on/off vs. the stream task
 httpd_handle_t pageServer = NULL, streamServer = NULL;
-const size_t STREAM_BUF = 1024 * 1024;   // room for one full-resolution JPEG (PSRAM)
+const size_t STREAM_BUF = 256 * 1024;    // room for one live-view (VGA) JPEG (PSRAM)
 
 #define PART_BOUNDARY "frameboundary8675309"
 static const char* STREAM_TYPE = "multipart/x-mixed-replace;boundary=" PART_BOUNDARY;
@@ -214,7 +221,7 @@ esp_err_t pageHandler(httpd_req_t* req) {
     "<!doctype html><html><head><meta name=viewport content='width=device-width'>"
     "<title>Camera live view</title><style>body{margin:0;background:#111;color:#bbb;"
     "font-family:sans-serif;text-align:center}img{max-width:100%;height:auto}</style></head><body>"
-    "<p>Live view at full photo resolution (what the AI sees). Type G in the Serial Monitor to stop. "
+    "<p>Live view (640x480 preview; photos are taken at 2048x1536). Type G in the Serial Monitor to stop. "
     "It freezes for a moment while a job captures.</p>"
     "<img src='http://" + ip + ":81/stream'></body></html>";
   httpd_resp_set_type(req, "text/html");
