@@ -44,6 +44,13 @@ browser on the same Wi-Fi. Type **G** to stop. Button presses still work during 
 pauses, the 8 full-resolution photos are taken, and the stream resumes. The board runs warm while
 live view is on.
 
+### OV5640 autofocus camera (camera board)
+The camera board detects an OV5640 automatically. Install the **OV5640 Auto Focus for ESP32 Camera**
+library (Library Manager, search "OV5640"). Each job focuses once after the exposure settles and holds
+that focus for the whole burst; live view focuses continuously. The Serial Monitor prints
+`OV5640 autofocus ready` and `autofocus: focused in N ms`. An OV3660 still works as before. The OV5640
+runs hot: fit the included heat sinks.
+
 ### Heat guard (camera board)
 The camera board reads its chip temperature (approximate) every 2 s and prints it every 30 s;
 type **T** to print it now. Above 70 °C live view is switched off and refused. Above 80 °C new jobs

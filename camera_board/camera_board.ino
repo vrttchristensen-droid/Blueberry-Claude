@@ -1,11 +1,18 @@
 /*
-  Camera board: XIAO ESP32-S3 Sense + OV3660 + microSD (FAT32)
+  Camera board: XIAO ESP32-S3 Sense + OV5640 (autofocus) or OV3660 + microSD (FAT32)
 
   Board settings (Arduino IDE):
     Board: "XIAO_ESP32S3"
     PSRAM: "OPI PSRAM"   <-- required
-  Libraries: ArduinoJson (v7), "WebSockets" by Markus Sattler.
+  Libraries: ArduinoJson (v7), "WebSockets" by Markus Sattler,
+             "OV5640 Auto Focus for ESP32 Camera" (by Eric Nam).
              esp_camera ships with the ESP32 core.
+
+  Autofocus (OV5640 only, detected automatically; an OV3660 works as before):
+    - Each time the camera starts, the autofocus program is loaded onto the sensor.
+    - Jobs: after the exposure settles, one autofocus pass runs and the focus is held
+      for the whole burst, so all 8 photos share the same focus.
+    - Live view: continuous autofocus, so it keeps refocusing as you move.
 
   Per job (everything below is OFF between jobs to keep the board cool):
     1. Stay connected to the server over a WebSocket; the server pushes
@@ -27,6 +34,7 @@
 #include <ArduinoJson.h>
 #include <WebSocketsClient.h>
 #include "esp_http_server.h"
+#include "ESP32_OV5640_AF.h"
 
 // ------------------------------------------------------------ config
 // Wi-Fi networks in priority order: the first one in range wins. Add or remove lines freely.
@@ -43,6 +51,7 @@ const int      SHOTS       = 8;
 const int      KEEP        = 4;
 const int      MIN_UPLOADS = 3;        // server needs 3/4 agreement anyway
 const uint32_t WARMUP_MS   = 800;      // auto-exposure settle time; raise if photos come out dark
+const uint32_t AF_TIMEOUT_MS = 2500;   // OV5640: max wait for autofocus before shooting anyway
 const framesize_t FRAME    = FRAMESIZE_QXGA;  // 2048x1536, max for OV3660; still under the AI's no-resize limit (UXGA = 1600x1200 is faster)
 const framesize_t STREAM_FRAME = FRAME;          // live view: same resolution & quality as the photos
 const int      STREAM_MAX_FPS = 12;              // live view frame-rate cap
@@ -90,6 +99,9 @@ void setFast(bool fast) {
 }
 
 // ------------------------------------------------------------ camera
+OV5640 ov5640 = OV5640();   // autofocus helper (only used when an OV5640 is fitted)
+bool hasAF = false;         // true once the autofocus program is loaded on the sensor
+
 bool initCamera(framesize_t size = FRAME) {
   camera_config_t c = {};
   c.ledc_channel = LEDC_CHANNEL_0;
@@ -118,6 +130,7 @@ bool initCamera(framesize_t size = FRAME) {
   if (err != ESP_OK) { Serial.printf("camera init failed 0x%x\n", err); return false; }
 
   sensor_t* s = esp_camera_sensor_get();
+  hasAF = false;
   if (s->id.PID == OV3660_PID) {
     // Check a saved image: if text is upside down or mirrored, change these.
     // Orientation matters: "topmost question" is judged from the image.
@@ -125,15 +138,54 @@ bool initCamera(framesize_t size = FRAME) {
     s->set_hmirror(s, 0);
     s->set_brightness(s, 1);
     s->set_saturation(s, -2);       // text doesn't need color
+  } else if (s->id.PID == OV5640_PID) {
+    // Check live view: if the picture is upside down or mirrored, change these two.
+    s->set_vflip(s, 1);
+    s->set_hmirror(s, 0);
+    s->set_saturation(s, -2);       // text doesn't need color
+    // Load the autofocus program onto the sensor (needed after every camera start)
+    uint32_t t = millis();
+    ov5640.start(s);
+    if (ov5640.focusInit() == 0) {
+      hasAF = true;
+      Serial.printf("OV5640 autofocus ready (%lu ms)\n", (unsigned long)(millis() - t));
+    } else {
+      Serial.println("OV5640 autofocus program failed to load; using fixed focus");
+    }
   }
   return true;
+}
+
+// OV5640 autofocus registers (OV5640 software application note):
+//   0x3022 CMD_MAIN   0x03 = single autofocus, 0x08 = release focus
+//   0x3023 CMD_ACK    0x00 = command finished
+//   0x3029 FW_STATUS  0x00 = focusing, 0x10 = focused, 0x70 = idle
+// One autofocus pass; the lens then HOLDS that focus. Frames are pulled meanwhile so
+// exposure keeps tracking. Returns true if it reported "focused" before the timeout.
+bool focusOnce() {
+  if (!hasAF) return false;
+  sensor_t* s = esp_camera_sensor_get();
+  uint32_t t0 = millis();
+  s->set_reg(s, 0x3023, 0xff, 0x01);
+  s->set_reg(s, 0x3022, 0xff, 0x03);            // trigger single autofocus
+  while (millis() - t0 < AF_TIMEOUT_MS) {
+    camera_fb_t* fb = esp_camera_fb_get();
+    if (fb) esp_camera_fb_return(fb);
+    if (s->get_reg(s, 0x3029, 0xff) == 0x10) {
+      Serial.printf("autofocus: focused in %lu ms\n", (unsigned long)(millis() - t0));
+      return true;
+    }
+  }
+  Serial.printf("autofocus: not confirmed after %lu ms, shooting anyway\n",
+                (unsigned long)(millis() - t0));
+  return false;
 }
 
 // The Sense board has no camera power-down pin, so put the sensor into its own
 // software standby before releasing it. (The next init resets and wakes it.)
 void cameraOff() {
   sensor_t* s = esp_camera_sensor_get();
-  if (s) s->set_reg(s, 0x3008, 0xff, 0x42);   // OV3660 SYSTEM_CTROL0: software power-down
+  if (s) s->set_reg(s, 0x3008, 0xff, 0x42);   // OV3660/OV5640 SYSTEM_CTROL0: software power-down
   esp_camera_deinit();
 }
 
@@ -227,7 +279,12 @@ void startServers() {
 
 void streamCameraOn() {
   xSemaphoreTake(camLock, portMAX_DELAY);
-  if (!camOn && initCamera(STREAM_FRAME)) camOn = true;
+  if (!camOn && initCamera(STREAM_FRAME)) {
+    camOn = true;
+    // OV5640: keep refocusing continuously while live view is on
+    if (hasAF) Serial.println(ov5640.autoFocusMode() == 0 ? "live view: continuous autofocus on"
+                                                          : "live view: continuous autofocus failed");
+  }
   xSemaphoreGive(camLock);
 }
 
@@ -355,6 +412,9 @@ void runJob(const String& id) {
     camera_fb_t* fb = esp_camera_fb_get();
     if (fb) esp_camera_fb_return(fb);
   }
+
+  // OV5640: focus once, then hold that focus for the whole burst
+  focusOnce();
 
   // Burst: 8 frames straight into memory, nothing else in between
   uint32_t tBurst = millis();
