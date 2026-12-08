@@ -27,6 +27,8 @@ server ──pushes the result over the button board's open WebSocket──▶ v
    for 24/7.
 
 Optional env vars: `CLAUDE_MODEL`, `JOB_TIMEOUT_S` (90), `RESULT_HOLD_S` (120).
+`AI_EFFORT` (default `low`): how much the model thinks before answering; `medium`/`high` are more careful
+but slower. `MAX_TOKENS` (default 4000): newer models' thinking counts toward this, so keep it large.
 The model is asked to reply with only the letter (or UNCLEAR), which keeps each read short.
 `CLAUDE_MODEL=claude-haiku-5-5` reads photos noticeably faster but is less accurate on hard
 questions; the default is `claude-sonnet-5-5`. Render's logs show `image read in X s` for each

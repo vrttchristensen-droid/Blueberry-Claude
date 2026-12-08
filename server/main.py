@@ -41,6 +41,12 @@ log = logging.getLogger("mcq")
 # ---------------------------------------------------------------- config
 DEVICE_KEY = os.environ.get("DEVICE_KEY", "")
 MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5")
+# Newer models think before answering, and that thinking counts toward max_tokens. Leave plenty
+# of room (you're only billed for what's used) so the answer letter is never cut off.
+MAX_TOKENS = int(os.environ.get("MAX_TOKENS", "4000"))
+# How much the model thinks: low = fastest. Set AI_EFFORT=medium or high in Render for more
+# careful reads (slower); set it to an empty value to use the model's default.
+EFFORT = os.environ.get("AI_EFFORT", "low").strip()
 JOB_TIMEOUT_S = float(os.environ.get("JOB_TIMEOUT_S", "90"))      # whole job, press -> result
 RESULT_HOLD_S = float(os.environ.get("RESULT_HOLD_S", "120"))     # uncollected result auto-closes
 REQUIRED_AGREEMENT = 3
@@ -231,7 +237,8 @@ async def read_one(jpeg: bytes, job_id: str | None = None, rank: int | None = No
     t0 = time.time()
     msg = await client.messages.create(
         model=MODEL,
-        max_tokens=30,          # the reply is a letter, a few letters, or UNCLEAR
+        max_tokens=MAX_TOKENS,  # room for thinking + the letter(s)
+        extra_body={"output_config": {"effort": EFFORT}} if EFFORT else None,
         messages=[{
             "role": "user",
             "content": [
@@ -243,6 +250,9 @@ async def read_one(jpeg: bytes, job_id: str | None = None, rank: int | None = No
         }],
     )
     text = "".join(b.text for b in msg.content if b.type == "text").strip()
+    if not text:   # e.g. thinking used up max_tokens, or a refusal: say so instead of a blank
+        log.warning("model returned no answer text (stop_reason=%s)", msg.stop_reason)
+        text = f"(no answer text; stop_reason={msg.stop_reason})"
     ans = parse_answer(text)
     log.info("image read in %.1f s: %r -> %s", time.time() - t0, text[:40], ans)
     if job_id is not None and last_debug["job_id"] == job_id:
