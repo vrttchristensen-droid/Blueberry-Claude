@@ -48,11 +48,17 @@ WS_HEADER = 11  # binary image message: 1 byte rank + 10 byte job id
 
 PROMPT = """This photo shows one or more multiple-choice questions on paper or a screen.
 
+The camera may have been held sideways or upside down, so the photo can be rotated
+90, 180 or 270 degrees. That is normal and is NOT a reason to answer UNCLEAR.
+First work out which way the text reads, and mentally rotate the photo so the text is upright.
+From here on, "top" means the top of the PAGE as the text reads, not the top of the photo.
+
 1. Find every multiple-choice question whose text and options are visible.
 2. Choose ONE question:
    - If a finger or fingertip is clearly visible, choose the question it is pointing at
      (the question in the direction the fingertip points, nearest to the tip).
-   - If no finger is clearly identifiable, choose the question closest to the TOP of the image.
+   - If no finger is clearly identifiable, choose the question closest to the top of the page
+     (the first question in reading order).
 3. Read that question and its options, and determine the correct answer.
 4. Report the answer as a letter by POSITION: first option = A, second = B, and so on,
    even if the options are labeled 1/2/3/4, a/b/c/d, or not labeled at all.
