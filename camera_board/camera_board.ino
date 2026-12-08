@@ -43,7 +43,7 @@ const int      SHOTS       = 8;
 const int      KEEP        = 4;
 const int      MIN_UPLOADS = 3;        // server needs 3/4 agreement anyway
 const uint32_t WARMUP_MS   = 800;      // auto-exposure settle time; raise if photos come out dark
-const framesize_t FRAME    = FRAMESIZE_UXGA;  // 1600x1200; QXGA (2048x1536) is max for OV3660
+const framesize_t FRAME    = FRAMESIZE_QXGA;  // 2048x1536, max for OV3660; still under the AI's no-resize limit (UXGA = 1600x1200 is faster)
 const framesize_t STREAM_FRAME = FRAMESIZE_VGA;  // live view: 640x480 keeps it smooth
 
 const uint32_t CPU_FAST_MHZ = 240;     // during a job / live view
