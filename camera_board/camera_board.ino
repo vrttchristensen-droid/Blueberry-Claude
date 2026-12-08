@@ -44,7 +44,8 @@ const int      KEEP        = 4;
 const int      MIN_UPLOADS = 3;        // server needs 3/4 agreement anyway
 const uint32_t WARMUP_MS   = 800;      // auto-exposure settle time; raise if photos come out dark
 const framesize_t FRAME    = FRAMESIZE_QXGA;  // 2048x1536, max for OV3660; still under the AI's no-resize limit (UXGA = 1600x1200 is faster)
-const framesize_t STREAM_FRAME = FRAMESIZE_VGA;  // live view: 640x480 keeps it smooth
+const framesize_t STREAM_FRAME = FRAME;          // live view: same resolution & quality as the photos
+const int      STREAM_MAX_FPS = 12;              // live view frame-rate cap
 
 const uint32_t CPU_FAST_MHZ = 240;     // during a job / live view
 const uint32_t CPU_IDLE_MHZ = 80;      // between jobs (lowest speed Wi-Fi supports)
@@ -143,7 +144,7 @@ volatile bool streaming = false;   // live view mode on
 volatile bool camOn = false;       // camera running in live-view resolution
 SemaphoreHandle_t camLock;         // guards camera on/off vs. the stream task
 httpd_handle_t pageServer = NULL, streamServer = NULL;
-const size_t STREAM_BUF = 200 * 1024;
+const size_t STREAM_BUF = 1024 * 1024;   // room for one full-resolution JPEG (PSRAM)
 
 #define PART_BOUNDARY "frameboundary8675309"
 static const char* STREAM_TYPE = "multipart/x-mixed-replace;boundary=" PART_BOUNDARY;
@@ -156,7 +157,8 @@ esp_err_t pageHandler(httpd_req_t* req) {
     "<!doctype html><html><head><meta name=viewport content='width=device-width'>"
     "<title>Camera live view</title><style>body{margin:0;background:#111;color:#bbb;"
     "font-family:sans-serif;text-align:center}img{max-width:100%;height:auto}</style></head><body>"
-    "<p>Live view. Type G in the Serial Monitor to stop. It freezes for a moment while a job captures.</p>"
+    "<p>Live view at full photo resolution (what the AI sees). Type G in the Serial Monitor to stop. "
+    "It freezes for a moment while a job captures.</p>"
     "<img src='http://" + ip + ":81/stream'></body></html>";
   httpd_resp_set_type(req, "text/html");
   return httpd_resp_send(req, html.c_str(), html.length());
@@ -171,7 +173,14 @@ esp_err_t streamHandler(httpd_req_t* req) {
   if (!frame) return httpd_resp_send_500(req);
   httpd_resp_set_type(req, STREAM_TYPE);
 
+  const uint32_t minFrameMs = 1000 / STREAM_MAX_FPS;
+  uint32_t lastFrame = 0, fpsStart = millis(), fpsCount = 0;
   while (streaming) {
+    // Frame-rate cap: wait until at least 1/STREAM_MAX_FPS s has passed since the last frame
+    uint32_t since = millis() - lastFrame;
+    if (lastFrame && since < minFrameMs) vTaskDelay(pdMS_TO_TICKS(minFrameMs - since));
+    lastFrame = millis();
+
     size_t len = 0;
     xSemaphoreTake(camLock, portMAX_DELAY);
     if (camOn) {
@@ -189,6 +198,14 @@ esp_err_t streamHandler(httpd_req_t* req) {
     if (httpd_resp_send_chunk(req, STREAM_SEP, strlen(STREAM_SEP)) != ESP_OK) break;
     if (httpd_resp_send_chunk(req, hdr, hlen) != ESP_OK) break;
     if (httpd_resp_send_chunk(req, (const char*)frame, len) != ESP_OK) break;  // browser closed
+
+    fpsCount++;                                    // report the real frame rate every 5 s
+    if (millis() - fpsStart >= 5000) {
+      Serial.printf("live view: %.1f fps (cap %d), %u KB/frame\n",
+                    fpsCount * 1000.0f / (millis() - fpsStart), STREAM_MAX_FPS, (unsigned)(len / 1024));
+      fpsStart = millis();
+      fpsCount = 0;
+    }
   }
   heap_caps_free(frame);
   return ESP_OK;
