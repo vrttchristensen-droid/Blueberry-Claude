@@ -48,10 +48,15 @@ WS_HEADER = 11  # binary image message: 1 byte rank + 10 byte job id
 
 PROMPT = """This photo shows one or more multiple-choice questions on paper or a screen.
 
-The camera may have been held sideways or upside down, so the photo can be rotated
-90, 180 or 270 degrees. That is normal and is NOT a reason to answer UNCLEAR.
-First work out which way the text reads, and mentally rotate the photo so the text is upright.
-From here on, "top" means the top of the PAGE as the text reads, not the top of the photo.
+The camera is hand-held, so the photo can be rotated by ANY angle (slightly tilted, 45 degrees,
+sideways, upside down) and the page may be seen at a slant. That is normal and is NOT a reason
+to answer UNCLEAR. First work out which direction the lines of text run, and mentally rotate the
+photo so the text is upright. From here on, "top" means the top of the PAGE as the text reads,
+not the top of the photo.
+
+The photo may also be blurry or out of focus. Read it anyway: use the shapes and length of words,
+context, and the parts that are clearer to work out the question and the options. Partly readable
+is good enough. Only answer UNCLEAR if you truly cannot tell what the question or its options say.
 
 1. Find every multiple-choice question whose text and options are visible.
 2. Choose ONE question:
@@ -60,10 +65,10 @@ From here on, "top" means the top of the PAGE as the text reads, not the top of 
    - If no finger is clearly identifiable, choose the question closest to the top of the page
      (the first question in reading order).
 3. Read that question and its options, and determine the correct answer.
-4. Report the answer as a letter by POSITION: first option = A, second = B, and so on,
-   even if the options are labeled 1/2/3/4, a/b/c/d, or not labeled at all.
-5. If the chosen question or its options are too blurry, cut off, or obscured to read
-   with confidence, answer UNCLEAR. Do not guess.
+4. Report the answer as a letter by POSITION in reading order: first option = A, second = B,
+   and so on, even if the options are labeled 1/2/3/4, a/b/c/d, or not labeled at all.
+5. Answer UNCLEAR only if there is no readable multiple-choice question in the photo, or the
+   chosen question or its options are cut off or too blurred to make out at all.
 
 Reply with ONLY the single letter (A, B, C, D, E, F, G or H) or the word UNCLEAR.
 No other words, punctuation or explanation."""
