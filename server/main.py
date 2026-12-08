@@ -31,6 +31,9 @@ from collections import Counter
 
 from anthropic import AsyncAnthropic
 from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse, Response
+import hmac
+import html as html_lib
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("mcq")
@@ -88,6 +91,8 @@ job: dict | None = None             # the single active job
 camera_ws: WebSocket | None = None  # the camera board's live connection
 button_ws: WebSocket | None = None  # the button board's live connection (results are pushed down it)
 _bg: set = set()                    # keep references to small background tasks
+# The most recent job's photos and AI replies, for the /debug page (kept in memory only)
+last_debug: dict = {"job_id": None, "created": None, "images": {}, "replies": {}, "result": None}
 
 
 # ---------------------------------------------------------------- helpers
@@ -122,6 +127,8 @@ def _finish_locked(outcome: str, reason: str | None = None, answer: str | None =
         },
     )
     log.info("job %s done in %.1f s: %s", job["id"], job["done_at"] - job["created"], job["result"])
+    if last_debug["job_id"] == job["id"]:
+        last_debug["result"] = dict(job["result"], seconds=round(job["done_at"] - job["created"], 1))
     _spawn(_push_result(job["id"]))   # send it to the button board right away if it's connected
 
 
@@ -177,6 +184,7 @@ async def _create_job(battery_pct) -> tuple[int, dict]:
             "tasks": [],
             "battery_pct": battery_pct,
         }
+        last_debug.update(job_id=new_id, created=job["created"], images={}, replies={}, result=None)
         log.info("job %s created and sent to camera (battery %s%%)", new_id, battery_pct)
         return 200, {"job_id": new_id}
 
@@ -218,7 +226,7 @@ def _decide_locked(j: dict) -> None:
         _finish_locked("retake", reason=f"agreement below {REQUIRED_AGREEMENT}/{expected}")
 
 
-async def read_one(jpeg: bytes) -> str:
+async def read_one(jpeg: bytes, job_id: str | None = None, rank: int | None = None) -> str:
     """Ask the vision model about one image. Returns 'B', 'A,C,D' or 'UNCLEAR'."""
     t0 = time.time()
     msg = await client.messages.create(
@@ -237,17 +245,24 @@ async def read_one(jpeg: bytes) -> str:
     text = "".join(b.text for b in msg.content if b.type == "text").strip()
     ans = parse_answer(text)
     log.info("image read in %.1f s: %r -> %s", time.time() - t0, text[:40], ans)
+    if job_id is not None and last_debug["job_id"] == job_id:
+        last_debug["replies"][rank] = {"text": text, "vote": ans, "secs": round(time.time() - t0, 1)}
     return ans
 
 
 async def analyze_one(job_id: str, rank: int, jpeg: bytes) -> None:
     try:
-        vote = await read_one(jpeg)
+        vote = await read_one(jpeg, job_id, rank)
     except asyncio.CancelledError:
+        if last_debug["job_id"] == job_id:
+            last_debug["replies"].setdefault(rank, {"text": "(not needed: answer already decided)",
+                                                    "vote": "-", "secs": None})
         return
     except Exception as e:
         log.error("vision call failed: %r", e)
         vote = "UNCLEAR"
+        if last_debug["job_id"] == job_id:
+            last_debug["replies"][rank] = {"text": f"AI call failed: {e!r}"[:300], "vote": vote, "secs": None}
     async with lock:
         if job is None or job["id"] != job_id or job["status"] == "done":
             return
@@ -268,6 +283,8 @@ def _add_image_locked(j: dict, rank: int, data: bytes) -> str | None:
     if rank in j["received"]:
         return None  # duplicate; ignore
     j["received"].add(rank)
+    if last_debug["job_id"] == j["id"]:
+        last_debug["images"][rank] = data
     if j["first_image_at"] is None:
         j["first_image_at"] = time.time()
         log.info("job %s first photo after %.1f s", j["id"], j["first_image_at"] - j["created"])
@@ -286,6 +303,63 @@ def _submit_locked(j: dict) -> None:
         _finish_locked("retake", reason=f"only {j['expected']} images received")
         return
     _decide_locked(j)
+
+
+# ---------------------------------------------------------------- debug page
+# Open https://<your-service>.onrender.com/debug?key=<DEVICE_KEY> in a browser to see the last
+# press's photos exactly as the AI received them, with what the AI answered for each.
+def _check_query_key(key: str | None) -> None:
+    if not DEVICE_KEY or not key or not hmac.compare_digest(key, DEVICE_KEY):
+        raise HTTPException(401, "add ?key=<your DEVICE_KEY> to the address")
+
+
+@app.get("/debug", response_class=HTMLResponse)
+async def debug_page(key: str | None = None):
+    _check_query_key(key)
+    d = last_debug
+    esc = html_lib.escape
+    if d["job_id"] is None:
+        body = "<p>No presses since the server last started. Press the button, then reload.</p>"
+    else:
+        ago = int(time.time() - d["created"])
+        r = d["result"]
+        if r is None:
+            summary = "still running... reload in a few seconds"
+        else:
+            summary = (f"<b>{esc(str(r.get('outcome')))}</b>"
+                       f"{' ' + esc(str(r.get('answer'))) if r.get('answer') else ''}"
+                       f"{' (' + esc(str(r.get('reason'))) + ')' if r.get('reason') else ''}"
+                       f" in {r.get('seconds')} s")
+        body = (f"<p>Job <code>{esc(d['job_id'])}</code>, {ago} s ago. Model: <code>{esc(MODEL)}</code><br>"
+                f"Result: {summary}</p>")
+        for rank in sorted(d["images"]):
+            rep = d["replies"].get(rank, {"text": "(still reading)", "vote": "", "secs": None})
+            size_kb = len(d["images"][rank]) // 1024
+            secs = rep.get("secs")
+            took = " (%s s)" % secs if secs is not None else ""
+            body += (f"<figure><figcaption>Photo {rank + 1}: vote <b>{esc(str(rep['vote']))}</b>, "
+                     f"AI said &ldquo;{esc(str(rep['text']))}&rdquo;"
+                     f"{took}, {size_kb} KB</figcaption>"
+                     f"<a href='/debug/img/{rank}?key={esc(key)}'>"
+                     f"<img src='/debug/img/{rank}?key={esc(key)}' alt='photo {rank + 1}'></a></figure>")
+    page = f"""<!doctype html><html><head><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1"><title>Last press</title>
+<style>body{{font-family:system-ui,sans-serif;margin:16px;background:#f6f6f6;color:#111}}
+figure{{margin:16px 0;background:#fff;padding:8px;border-radius:8px}}
+img{{width:100%;height:auto;display:block;margin-top:6px}}
+@media (prefers-color-scheme:dark){{body{{background:#161616;color:#eee}}figure{{background:#222}}}}</style>
+</head><body><h1>Last press</h1>{body}<p><a href="?key={esc(key)}">Reload</a>
+(tap a photo to open it full size)</p></body></html>"""
+    return HTMLResponse(page, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/debug/img/{rank}")
+async def debug_image(rank: int, key: str | None = None):
+    _check_query_key(key)
+    data = last_debug["images"].get(rank)
+    if data is None:
+        raise HTTPException(404, "no such photo")
+    return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
 # ---------------------------------------------------------------- routes

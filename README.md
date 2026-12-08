@@ -44,6 +44,11 @@ browser on the same Wi-Fi. Type **G** to stop. Button presses still work during 
 pauses, the 8 full-resolution photos are taken, and the stream resumes. The board runs warm while
 live view is on.
 
+### Debug page: see what the AI saw
+Open `https://<your-service>.onrender.com/debug?key=<DEVICE_KEY>` in a browser. It shows the last press's
+4 photos exactly as the AI received them, what the AI answered for each, and the result. Kept in memory
+only (gone after a server restart). Anyone with the link can see it, so don't share it.
+
 ### OV5640 autofocus camera (camera board)
 The camera board detects an OV5640 automatically. Install the **OV5640 Auto Focus for ESP32 Camera**
 library (Library Manager, search "OV5640"). Each job focuses once after the exposure settles and holds
