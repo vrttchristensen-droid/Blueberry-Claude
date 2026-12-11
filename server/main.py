@@ -68,9 +68,12 @@ reads, and treat the page as upright. "Top" below means the top of the page as t
 
 1. Find every multiple-choice question whose text and options are visible.
 2. Choose ONE question:
-   - If a finger or fingertip is clearly visible, choose the question it is pointing at
-     (the question in the direction the fingertip points, nearest to the tip).
-   - If no finger is clearly identifiable, choose the question closest to the TOP of the page.
+   - If a finger or fingertip, or a pencil of any kind (wooden, mechanical, colored) or a pen,
+     is clearly visible pointing at the page, choose the question it is pointing at
+     (the question in the direction the tip points, nearest to the tip). For a pencil or pen
+     the tip is the writing point, not the eraser or cap end.
+   - If no finger, pencil or pen is clearly identifiable, choose the question closest to the
+     TOP of the page.
 3. Read that question and its options, and determine the correct answer.
    If the question says to select all that apply, choose all that are correct, or otherwise
    has more than one correct option, determine EVERY correct option.
