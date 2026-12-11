@@ -40,13 +40,18 @@ log = logging.getLogger("mcq")
 
 # ---------------------------------------------------------------- config
 DEVICE_KEY = os.environ.get("DEVICE_KEY", "")
-MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5")
+# Smartest model available (Dec 2026): Claude Fable 5.2. Set CLAUDE_MODEL in Render to override.
+MODEL = os.environ.get("CLAUDE_MODEL", "claude-fable-5-2")
+# If the main model declines to answer (stop_reason "refusal"), that photo is re-read with this one.
+# Set FALLBACK_MODEL to an empty value to turn this off.
+FALLBACK_MODEL = os.environ.get("FALLBACK_MODEL", "claude-opus-5-5").strip()
 # Newer models think before answering, and that thinking counts toward max_tokens. Leave plenty
 # of room (you're only billed for what's used) so the answer letter is never cut off.
 MAX_TOKENS = int(os.environ.get("MAX_TOKENS", "4000"))
-# How much the model thinks: low = fastest. Set AI_EFFORT=medium or high in Render for more
-# careful reads (slower); set it to an empty value to use the model's default.
-EFFORT = os.environ.get("AI_EFFORT", "low").strip()
+# How much the model thinks before answering: low (fastest), medium, high (most careful, slowest).
+# Medium is a balance for hard or blurry photos. Set AI_EFFORT in Render to change it; an empty
+# value uses the model's own default.
+EFFORT = os.environ.get("AI_EFFORT", "medium").strip()
 JOB_TIMEOUT_S = float(os.environ.get("JOB_TIMEOUT_S", "90"))      # whole job, press -> result
 RESULT_HOLD_S = float(os.environ.get("RESULT_HOLD_S", "120"))     # uncollected result auto-closes
 REQUIRED_AGREEMENT = 3
@@ -232,11 +237,9 @@ def _decide_locked(j: dict) -> None:
         _finish_locked("retake", reason=f"agreement below {REQUIRED_AGREEMENT}/{expected}")
 
 
-async def read_one(jpeg: bytes, job_id: str | None = None, rank: int | None = None) -> str:
-    """Ask the vision model about one image. Returns 'B', 'A,C,D' or 'UNCLEAR'."""
-    t0 = time.time()
-    msg = await client.messages.create(
-        model=MODEL,
+async def _ask(model: str, jpeg: bytes):
+    return await client.messages.create(
+        model=model,
         max_tokens=MAX_TOKENS,  # room for thinking + the letter(s)
         extra_body={"output_config": {"effort": EFFORT}} if EFFORT else None,
         messages=[{
@@ -249,12 +252,24 @@ async def read_one(jpeg: bytes, job_id: str | None = None, rank: int | None = No
             ],
         }],
     )
+
+
+async def read_one(jpeg: bytes, job_id: str | None = None, rank: int | None = None) -> str:
+    """Ask the vision model about one image. Returns 'B', 'A,C,D' or 'UNCLEAR'."""
+    t0 = time.time()
+    msg = await _ask(MODEL, jpeg)
+    via = ""
+    if msg.stop_reason == "refusal" and FALLBACK_MODEL and FALLBACK_MODEL != MODEL:
+        log.warning("%s declined this photo; re-reading with %s", MODEL, FALLBACK_MODEL)
+        msg = await _ask(FALLBACK_MODEL, jpeg)
+        via = f" [via fallback {FALLBACK_MODEL}]"
     text = "".join(b.text for b in msg.content if b.type == "text").strip()
     if not text:   # e.g. thinking used up max_tokens, or a refusal: say so instead of a blank
         log.warning("model returned no answer text (stop_reason=%s)", msg.stop_reason)
         text = f"(no answer text; stop_reason={msg.stop_reason})"
     ans = parse_answer(text)
-    log.info("image read in %.1f s: %r -> %s", time.time() - t0, text[:40], ans)
+    text += via
+    log.info("image read in %.1f s: %r -> %s", time.time() - t0, text[:80], ans)
     if job_id is not None and last_debug["job_id"] == job_id:
         last_debug["replies"][rank] = {"text": text, "vote": ans, "secs": round(time.time() - t0, 1)}
     return ans

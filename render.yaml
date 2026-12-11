@@ -14,4 +14,6 @@ services:
       - key: ANTHROPIC_API_KEY
         sync: false
       - key: CLAUDE_MODEL
-        value: claude-sonnet-5-5
+        value: claude-fable-5-2
+      - key: AI_EFFORT
+        value: medium
