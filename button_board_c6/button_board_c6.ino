@@ -48,6 +48,7 @@ struct WifiNet { const char* ssid; const char* pass; };
 WifiNet WIFI_NETWORKS[] = {
   {"your-ssid",         "your-password"},   // 1st choice
   {"your-phone-hotspot", "hotspot-password"}, // 2nd choice
+  {"open-network-name",  ""},                 // 3rd choice: network with NO password (empty "")
 };
 const int WIFI_COUNT = sizeof(WIFI_NETWORKS) / sizeof(WIFI_NETWORKS[0]);
 const char* SERVER      = "https://your-service.onrender.com";  // no trailing slash
