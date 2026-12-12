@@ -106,14 +106,12 @@ If photos come out dark, raise `WARMUP_MS` (800 ms).
 |---|---|
 | Press accepted / ready | 1 sharp tick |
 | Answer | N strong clicks (A=1, B=2, C=3, D=4, E=5), played twice |
-| Select-all answer | 1 medium buzz, then each correct letter's clicks with a pause between letters (A,C,D = 1 … 3 … 4 clicks), played twice |
 | Retake (2/4 or worse, unclear, capture failed) | 2 long buzzes |
 | Busy (job already running) | 1 very long buzz |
 | Error (no Wi-Fi, server down, timeout) | 4 rapid buzzes |
 | Low battery (<15%) | 3 pulses |
 
-For select-all questions the AI reports every correct letter, and 3 of the 4 photos must agree on the
-exact same set. Answers are reported **by position**: "C" means the third option, whatever its printed label.
+Answers are reported **by position**: "C" means the third option, whatever its printed label.
 
 ## Failure handling
 - Camera board not connected when the button is pressed → immediate error pattern.

@@ -28,8 +28,6 @@
   Haptic patterns
     Press accepted      : 1 sharp tick
     Answer              : N strong clicks (A=1 ... E=5), played twice
-    Select-all answer   : 1 medium buzz, then each letter's clicks with a pause between
-                          letters (e.g. A,C = 1 click ... 3 clicks), played twice
     Retake              : 2 long (750 ms) buzzes
     Busy (job running)  : 1 very long (1 s) buzz
     Error / timeout     : 4 rapid short buzzes
@@ -128,24 +126,6 @@ void hapticAnswer(int index) {                       // 1-based
   }
 }
 
-// Select-all answer: 1 medium buzz (= "several letters coming"), then each letter's clicks
-// with a longer pause between letters. The whole sequence plays twice.
-void hapticAnswerMulti(const int* idx, int n) {
-  Serial.print("[haptic] SELECT ALL:");
-  for (int i = 0; i < n; i++) Serial.printf(" %c(%d)", 'A' + idx[i] - 1, idx[i]);
-  Serial.println();
-  delay(800);  // gap so the ack tick isn't counted
-  for (int r = 0; r < ANSWER_REPEATS; r++) {
-    pulse(400);                                      // intro buzz: multiple answers
-    delay(800);
-    for (int i = 0; i < n; i++) {
-      pulses(idx[i], 150, 350);                      // clicks for this letter
-      if (i < n - 1) delay(1200);                    // pause between letters
-    }
-    if (r < ANSWER_REPEATS - 1) delay(2500);
-  }
-}
-
 // ------------------------------------------------------------ network
 bool tryNetwork(const WifiNet& n, uint32_t timeoutMs) {
   Serial.printf("Wi-Fi: trying \"%s\"...\n", n.ssid);
@@ -234,12 +214,7 @@ String waitForEvent(const char* a, const char* b, const char* c, uint32_t timeou
 void playResult(JsonDocument& d) {
   const char* outcome = d["outcome"] | "error";
   int index = d["index"] | 0;
-  JsonArray list = d["indices"].as<JsonArray>();
-  int idx[8], n = 0;
-  for (JsonVariant v : list) if (n < 8) { int x = v | 0; if (x >= 1) idx[n++] = x; }
-
-  if (strcmp(outcome, "answer") == 0 && n > 1)      hapticAnswerMulti(idx, n);   // select-all
-  else if (strcmp(outcome, "answer") == 0 && index >= 1) hapticAnswer(index);
+  if (strcmp(outcome, "answer") == 0 && index >= 1) hapticAnswer(index);
   else if (strcmp(outcome, "retake") == 0)          hapticRetake();
   else                                              hapticError();
   if (haveGauge && gauge.cellPercent() < LOW_BATT_PCT) { delay(1000); hapticLowBatt(); }

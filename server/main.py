@@ -74,29 +74,32 @@ reads, and treat the page as upright. "Top" below means the top of the page as t
      the tip is the writing point, not the eraser or cap end.
    - If no finger, pencil or pen is clearly identifiable, choose the question closest to the
      TOP of the page.
-3. Read that question and its options, and determine the correct answer.
-   If the question says to select all that apply, choose all that are correct, or otherwise
-   has more than one correct option, determine EVERY correct option.
-4. Report the answer as a letter by POSITION: first option = A, second = B, and so on,
-   even if the options are labeled 1/2/3/4, a/b/c/d, or not labeled at all.
-   For a select-all question, report all the correct letters in order, separated by commas.
+3. Read that question and its answer choices, and determine the ONE correct answer choice.
+4. Report it as a letter by its POSITION in the list of answer choices: first choice = A,
+   second = B, third = C, and so on, even if the choices are labeled 1/2/3/4, a/b/c/d,
+   F/G/H/J, or not labeled at all.
+   Letters that appear inside the question, a diagram or the math (such as points, corners,
+   sides, angles or variables like A, B, x) are NOT answer choices. Only the position of the
+   correct answer choice matters.
 5. If the chosen question or its options are too blurry, cut off, or obscured to read
    with confidence, answer UNCLEAR. Do not guess.
 
-Reply with ONLY the letter (for example: B), or for a select-all question the letters
-separated by commas (for example: A,C,D), or the word UNCLEAR.
-No other words, punctuation or explanation."""
-LETTER_RE = re.compile(r"\b([A-H])\b")
+Reply with exactly one line and nothing else:
+ANSWER: <letter>
+for example "ANSWER: C", or "ANSWER: UNCLEAR"."""
+FINAL_RE = re.compile(r"ANSWER\s*[:=\-]?\s*(UNCLEAR|[A-H])\b", re.IGNORECASE)
+BARE_RE = re.compile(r"^\(?([A-H])\)?\.?$")
 
 
 def parse_answer(text: str) -> str:
-    """'B' -> 'B'; 'A, C,D' -> 'A,C,D'; anything with UNCLEAR or no letters -> 'UNCLEAR'.
-    Multiple letters are de-duplicated and sorted, so the same set always votes the same."""
-    t = text.upper()
-    if "UNCLEAR" in t:
-        return "UNCLEAR"
-    letters = sorted(set(LETTER_RE.findall(t)))
-    return ",".join(letters) if letters else "UNCLEAR"
+    """Reads the final 'ANSWER: X' line. Returns one letter 'A'..'H' or 'UNCLEAR'.
+    If there's no ANSWER line, only a reply that is nothing but a single letter counts;
+    letters inside any other text (e.g. the model's working) are never used as the answer."""
+    hits = FINAL_RE.findall(text)
+    if hits:
+        return hits[-1].upper()          # the last ANSWER line wins
+    m = BARE_RE.match(text.strip().upper())
+    return m.group(1) if m else "UNCLEAR"
 
 client = AsyncAnthropic()  # reads ANTHROPIC_API_KEY
 app = FastAPI()
@@ -125,17 +128,13 @@ def _finish_locked(outcome: str, reason: str | None = None, answer: str | None =
     for t in job["tasks"]:
         if t is not me and not t.done():
             t.cancel()   # result no longer matters; saves time and API cost
-    letters = answer.split(",") if answer else []
     job.update(
         status="done",
         done_at=time.time(),
         result={
             "outcome": outcome,                       # "answer" | "retake" | "error"
-            "answer": answer,                         # "B", or "A,C,D" for select-all, or None
-            "answers": letters,                       # ["A","C","D"]
-            "indices": [VALID.index(x) + 1 for x in letters],  # [1,3,4]: 1-based buzz counts
-            "index": VALID.index(letters[0]) + 1 if letters else 0,  # first one (older firmware)
-            "multi": len(letters) > 1,
+            "answer": answer,                         # "A".."H" or None
+            "index": VALID.index(answer) + 1 if answer else 0,  # 1-based buzz count
             "reason": reason,
             "votes": _votes_list(job),
         },
@@ -243,7 +242,7 @@ def _decide_locked(j: dict) -> None:
 async def _ask(model: str, jpeg: bytes):
     return await client.messages.create(
         model=model,
-        max_tokens=MAX_TOKENS,  # room for thinking + the letter(s)
+        max_tokens=MAX_TOKENS,  # room for thinking + the answer line
         extra_body={"output_config": {"effort": EFFORT}} if EFFORT else None,
         messages=[{
             "role": "user",
@@ -258,7 +257,7 @@ async def _ask(model: str, jpeg: bytes):
 
 
 async def read_one(jpeg: bytes, job_id: str | None = None, rank: int | None = None) -> str:
-    """Ask the vision model about one image. Returns 'B', 'A,C,D' or 'UNCLEAR'."""
+    """Ask the vision model about one image. Returns one letter 'A'..'H' or 'UNCLEAR'."""
     t0 = time.time()
     msg = await _ask(MODEL, jpeg)
     via = ""
