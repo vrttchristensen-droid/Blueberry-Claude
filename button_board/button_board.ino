@@ -78,7 +78,7 @@ String wsPayload;              // its full JSON
 // ------------------------------------------------------------ haptics
 // Every pattern is driven directly at full strength (real-time mode),
 // same as the hold-to-buzz test. Lower VIB_STRENGTH (0..0x7F) to soften everything.
-const uint8_t VIB_STRENGTH = 0x7F;   // 0x7F = max
+const uint8_t VIB_STRENGTH = 0x40;   // half strength (0x7F = max)
 
 // One buzz of `onMs` at full strength.
 void pulse(int onMs) {
