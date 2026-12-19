@@ -100,28 +100,30 @@ Power: between jobs the camera sensor is in standby and released, the SD card is
 CPU runs at 80 MHz and Wi-Fi uses modem sleep. A job switches to 240 MHz and full-speed Wi-Fi.
 If photos come out dark, raise `WARMUP_MS` (800 ms).
 
-## Button, buzzes and screen (`button_board_s3_nogauge`)
+## Button and buzzes (`button_board_s3_nogauge`)
 
-| Action / event | Buzz | Screen |
-|---|---|---|
-| Tap | asks a question | |
-| Hold 3 s (armed) | 3 very fast ticks | |
-| Hold 3–10 s, release | saves the page | |
-| Hold 10 s | clears saved pages | |
-| Board ready / request accepted | 1 short | "Ready" / "Thinking" |
-| Answer | N clicks (A=1 … H=8), break, N clicks again | "Answer: C" + the AI's few-word reason |
-| Page saved | short, long, short | "Saved" + pages in memory |
-| Saved pages cleared | ramp up, strong 2 s, ramp down | "Cleared" |
-| Retake / page unreadable | 2 long | "Retake" + why |
-| Error / camera not connected | 4 quick short | "Error" / "No camera" + detail |
-| Busy | 3 short | "Busy" |
-| No Wi-Fi | 1 long + 4 short | "No Wi-Fi" |
-| Server unreachable | 1 long + 6 short | "No server" |
+| Action / event | Buzz |
+|---|---|
+| Tap | asks a question |
+| Hold 3 s (armed) | 3 very fast ticks |
+| Hold 3–10 s, release | saves the page |
+| Hold 10 s | clears saved pages |
+| Board ready / request accepted | 1 short |
+| Answer | N clicks (A=1 … H=8), break, N clicks again |
+| Page saved | short, long, short |
+| Saved pages cleared | ramp up, strong 2 s, ramp down |
+| Retake / page unreadable | 2 long |
+| Error / camera not connected | 4 quick short |
+| Busy | 3 short |
+| No Wi-Fi | 1 long + 4 short |
+| Server unreachable | 1 long + 6 short |
+
+Each event (and the AI's few-word reason for an answer) is also printed in the Serial Monitor as a
+`[status]` line, and the server's debug page shows the reasons.
 
 Saved pages: while any page is saved, every question is answered with those pages as context.
 They expire after 15 minutes unused (`PAGE_TTL_MIN`), at most 10 are kept (`MAX_PAGES`), and the
-debug page lists them. The OLED is a 0.96" SSD1306 (128×64, I2C 0x3C) on SDA/SCL with the
-DRV2605L; it turns off 30 s after the last update. Libraries: add **Adafruit SSD1306**.
+debug page lists them.
 
 Answers are reported **by position**: "C" means the third option, whatever its printed label.
 
