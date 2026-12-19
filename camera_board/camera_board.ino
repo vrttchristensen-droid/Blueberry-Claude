@@ -74,15 +74,6 @@ const float TEMP_RESUME_C = 70.0;      // jobs allowed again once it cools below
 const uint32_t TEMP_PRINT_MS = 30000;  // how often to print the temperature
 
 #define SD_CS 21
-// The XIAO's yellow user LED is on GPIO21, the SAME pin as the SD card's chip-select.
-// It's kept ON (LOW) the whole time the board is powered and running, as a visible
-// "camera is active" indicator. It flickers while photos are written to the SD card.
-#define STATUS_LED 21
-
-void statusLedOn() {
-  pinMode(STATUS_LED, OUTPUT);
-  digitalWrite(STATUS_LED, LOW);   // LOW = LED on
-}
 
 // XIAO ESP32-S3 Sense camera pins
 #define PWDN_GPIO_NUM  -1
@@ -397,7 +388,7 @@ void freeShots() {
 // Saves all 8 photos + scores to /jobs/<id>/. The card is only mounted for this.
 void saveToSd(const String& id, const int* order) {
   uint32_t t0 = millis();
-  if (!SD.begin(SD_CS)) { Serial.println("SD: mount failed, photos not saved"); statusLedOn(); return; }
+  if (!SD.begin(SD_CS)) { Serial.println("SD: mount failed, photos not saved"); return; }
   String dir = "/jobs/" + id;
   SD.mkdir("/jobs");
   SD.mkdir(dir);
@@ -418,7 +409,6 @@ void saveToSd(const String& id, const int* order) {
     log.close();
   }
   SD.end();
-  statusLedOn();   // SD released the shared pin; LED back on
   Serial.printf("SD: saved %d photos in %lu ms\n", saved, (unsigned long)(millis() - t0));
 }
 
@@ -527,14 +517,12 @@ void onWsEvent(WStype_t type, uint8_t* payload, size_t length) {
 // ------------------------------------------------------------ setup / loop
 void setup() {
   Serial.begin(115200);
-  statusLedOn();   // LED on as soon as the board is running
   camLock = xSemaphoreCreateMutex();
   for (int i = 0; i < SHOTS; i++) shotBuf[i] = nullptr;
 
   if (!initCamera()) { delay(3000); ESP.restart(); }  // check the camera works...
   cameraOff();                                          // ...then keep it off until a job
   if (SD.begin(SD_CS)) { Serial.println("SD card OK"); SD.end(); }  // check, then unmount
-  statusLedOn();   // camera-active LED stays on from here on
   else Serial.println("WARNING: SD mount failed (FAT32?). Jobs still work; photos won't be saved.");
 
   WiFi.mode(WIFI_STA);
