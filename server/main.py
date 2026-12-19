@@ -19,9 +19,9 @@ Flow
 Saved pages ("hold to save"):
   - A press with "mode":"save" photographs a page (same camera burst). The sharpest photo is
     transcribed once (text + a short description of any pictures) and kept in memory.
-  - While any page is saved, every question is answered with those pages as context, and the
-    result carries "display": true and a supporting "quote" for the button board's screen
-    (those answers are shown on the screen, not buzzed).
+  - While any page is saved, every question is answered with those pages as context
+    (the result has "used_pages": true).
+  - Every answer carries "why": a very short reason (6 words or fewer) for the screen.
   - {"event":"clear"} (or POST /pages/clear) forgets them; they also expire after PAGE_TTL_MIN.
 
 The older HTTP upload endpoints (/camera/{id}/image|submit|fail) still work.
@@ -97,11 +97,16 @@ reads, and treat the page as upright. "Top" below means the top of the page as t
    with confidence, answer UNCLEAR. Do not guess.
 
 """
-REPLY_SINGLE = """Reply with exactly one line and nothing else:
+REPLY_SINGLE = """Reply with exactly two lines and nothing else:
 ANSWER: <letter>
-for example "ANSWER: C", or "ANSWER: UNCLEAR"."""
+WHY: <the reason, 6 words or fewer>
+for example:
+ANSWER: C
+WHY: Washington was the first president
+If the answer is UNCLEAR, write "ANSWER: UNCLEAR" and after "WHY:" say in a few words what
+made it unclear (for example "WHY: options cut off")."""
 PROMPT_BODY = PROMPT
-PROMPT = PROMPT_BODY + REPLY_SINGLE   # used when no pages are saved (unchanged from before)
+PROMPT = PROMPT_BODY + REPLY_SINGLE   # used when no pages are saved
 
 # Used when pages are saved: the transcribed pages go first, then the same instructions.
 CONTEXT_INTRO = """Earlier, these pages were photographed and transcribed from the book or document
@@ -111,13 +116,6 @@ with the question's own text, to work out the answer.
 """
 CONTEXT_OUTRO = """
 """
-REPLY_WITH_QUOTE = """Reply with exactly two lines and nothing else:
-ANSWER: <letter>
-QUOTE: <the one short sentence from the saved pages (or the question) that best supports the answer>
-for example:
-ANSWER: C
-QUOTE: George climbed up the tall ladder to reach the paint.
-If the answer is UNCLEAR, write "QUOTE: none"."""
 
 TRANSCRIBE_PROMPT = """This photo shows a page of a book or document. The camera is hand-held, so the
 photo may be rotated by any angle; work out which way the text reads.
@@ -130,13 +128,13 @@ If there is no readable page in the photo, or it is too blurry to read, reply wi
 word UNREADABLE."""
 FINAL_RE = re.compile(r"ANSWER\s*[:=\-]?\s*(UNCLEAR|[A-H])\b", re.IGNORECASE)
 BARE_RE = re.compile(r"^\(?([A-H])\)?\.?$")
-QUOTE_RE = re.compile(r"QUOTE\s*[:=\-]\s*(.+)", re.IGNORECASE)
+WHY_RE = re.compile(r"WHY\s*[:=\-]\s*(.+)", re.IGNORECASE)
 
 
 def build_prompt(context: str | None) -> str:
     if not context:
         return PROMPT
-    return CONTEXT_INTRO + context + CONTEXT_OUTRO + "\n" + PROMPT_BODY + REPLY_WITH_QUOTE
+    return CONTEXT_INTRO + context + CONTEXT_OUTRO + "\n" + PROMPT_BODY + REPLY_SINGLE
 
 
 def to_ascii(text: str) -> str:
@@ -147,12 +145,13 @@ def to_ascii(text: str) -> str:
     return unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode()
 
 
-def parse_quote(text: str) -> str:
-    hits = QUOTE_RE.findall(text)
+def parse_why(text: str) -> str:
+    """The short reason after 'WHY:' (plain ASCII for the screen, at most 60 characters)."""
+    hits = WHY_RE.findall(text)
     if not hits:
         return ""
-    q = to_ascii(hits[-1]).strip().strip('"').strip()
-    return "" if q.lower() in ("none", "n/a", "") else q[:240]
+    w = to_ascii(hits[-1]).strip().strip('"').strip()
+    return "" if w.lower() in ("none", "n/a") else w[:60]
 
 
 def parse_answer(text: str) -> str:
@@ -217,9 +216,8 @@ def _finish_locked(outcome: str, reason: str | None = None, answer: str | None =
         done_at=time.time(),
         result={
             "outcome": outcome,                       # "answer" | "saved" | "retake" | "error"
-            "answer": answer,                         # "A".."H" or None
+            "answer": answer,                         # "A".."H" or None (shown on the screen)
             "index": VALID.index(answer) + 1 if answer else 0,  # 1-based buzz count
-            "display": False,                         # True: show on the screen instead of buzzing
             "reason": reason,
             "votes": _votes_list(job),
             **extra,
@@ -284,7 +282,7 @@ async def _create_job(battery_pct, mode: str = "question") -> tuple[int, dict]:
             "battery_pct": battery_pct,
             "mode": mode,                # "question" or "save"
             "context": _pages_context() if mode == "question" else None,
-            "quotes": {},                # rank -> supporting quote (saved-page questions)
+            "whys": {},                  # rank -> short reason from the AI
             "images": {},                # rank -> jpeg (save mode)
             "save_started": False,
         }
@@ -324,17 +322,17 @@ def _decide_locked(j: dict) -> None:
     counts = Counter(v for v in j["votes"].values() if v != "UNCLEAR")
     best, n = counts.most_common(1)[0] if counts else (None, 0)
     if n >= REQUIRED_AGREEMENT:
-        if j["context"]:
-            quote = next((j["quotes"][r] for r in sorted(j["quotes"])
-                          if j["votes"].get(r) == best and j["quotes"][r]), "")
-            _finish_locked("answer", answer=best, display=True, quote=quote)
-        else:
-            _finish_locked("answer", answer=best)
+        why = next((j["whys"][r] for r in sorted(j["whys"])
+                    if j["votes"].get(r) == best and j["whys"][r]), "")
+        _finish_locked("answer", answer=best, why=why, used_pages=bool(j["context"]))
         return
     expected = j["expected"] if j["expected"] is not None else IMAGES_EXPECTED
     remaining = expected - len(j["votes"])
     if n + remaining < REQUIRED_AGREEMENT:
-        _finish_locked("retake", reason=f"agreement below {REQUIRED_AGREEMENT}/{expected}")
+        # Say why on the screen: what the unclear reads said, or that the reads disagreed
+        unclear = [j["whys"][r] for r in sorted(j["whys"]) if j["votes"].get(r) == "UNCLEAR" and j["whys"][r]]
+        reason = unclear[0] if unclear and len(unclear) >= len(j["votes"]) / 2 else "reads disagreed"
+        _finish_locked("retake", reason=reason)
 
 
 async def _ask(model: str, jpeg: bytes, prompt: str = PROMPT, max_tokens: int = MAX_TOKENS):
@@ -364,8 +362,7 @@ async def _ask_with_fallback(jpeg: bytes, prompt: str, max_tokens: int = MAX_TOK
 
 async def read_one(jpeg: bytes, job_id: str | None = None, rank: int | None = None,
                    context: str | None = None) -> tuple[str, str]:
-    """Ask the vision model about one image. Returns (letter 'A'..'H' or 'UNCLEAR', quote).
-    The quote is only asked for when saved pages are given as context."""
+    """Ask the vision model about one image. Returns (letter 'A'..'H' or 'UNCLEAR', short reason)."""
     t0 = time.time()
     msg, via = await _ask_with_fallback(jpeg, build_prompt(context))
     text = "".join(b.text for b in msg.content if b.type == "text").strip()
@@ -373,18 +370,18 @@ async def read_one(jpeg: bytes, job_id: str | None = None, rank: int | None = No
         log.warning("model returned no answer text (stop_reason=%s)", msg.stop_reason)
         text = f"(no answer text; stop_reason={msg.stop_reason})"
     ans = parse_answer(text)
-    quote = parse_quote(text) if context else ""
+    why = parse_why(text)
     text += via
     log.info("image read in %.1f s: %r -> %s", time.time() - t0, text[:80], ans)
     if job_id is not None and last_debug["job_id"] == job_id:
         last_debug["replies"][rank] = {"text": text, "vote": ans, "secs": round(time.time() - t0, 1)}
-    return ans, quote
+    return ans, why
 
 
 async def analyze_one(job_id: str, rank: int, jpeg: bytes) -> None:
     try:
         ctx = job["context"] if job is not None and job["id"] == job_id else None
-        vote, quote = await read_one(jpeg, job_id, rank, ctx)
+        vote, why = await read_one(jpeg, job_id, rank, ctx)
     except asyncio.CancelledError:
         if last_debug["job_id"] == job_id:
             last_debug["replies"].setdefault(rank, {"text": "(not needed: answer already decided)",
@@ -392,14 +389,14 @@ async def analyze_one(job_id: str, rank: int, jpeg: bytes) -> None:
         return
     except Exception as e:
         log.error("vision call failed: %r", e)
-        vote, quote = "UNCLEAR", ""
+        vote, why = "UNCLEAR", "AI call failed"
         if last_debug["job_id"] == job_id:
             last_debug["replies"][rank] = {"text": f"AI call failed: {e!r}"[:300], "vote": vote, "secs": None}
     async with lock:
         if job is None or job["id"] != job_id or job["status"] == "done":
             return
         job["votes"][rank] = vote
-        job["quotes"][rank] = quote
+        job["whys"][rank] = why
         _decide_locked(job)
 
 
@@ -513,7 +510,7 @@ async def debug_page(key: str | None = None):
                        f" in {r.get('seconds')} s")
         body = (f"<p>Job <code>{esc(d['job_id'])}</code> ({esc(str(d.get('mode')))}), {ago} s ago. "
                 f"Model: <code>{esc(MODEL)}</code><br>Result: {summary}"
-                f"{'<br>Screen quote: &ldquo;' + esc(str(r.get('quote'))) + '&rdquo;' if r and r.get('quote') else ''}"
+                f"{'<br>Screen reason: &ldquo;' + esc(str(r.get('why'))) + '&rdquo;' if r and r.get('why') else ''}"
                 f"</p>")
         for rank in sorted(d["images"]):
             rep = d["replies"].get(rank, {"text": "(still reading)", "vote": "", "secs": None})

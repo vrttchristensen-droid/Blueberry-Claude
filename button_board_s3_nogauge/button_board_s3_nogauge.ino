@@ -1,38 +1,56 @@
 /*
-  Button board, NO fuel gauge version: XIAO ESP32-S3 + DRV2605L (haptic) + button.
-  Same as /button_board with the fuel gauge code removed (no Adafruit MAX1704X library needed).
+  Button board, NO fuel gauge version: XIAO ESP32-S3 + DRV2605L (haptic) + button
+  + 0.96" SSD1306 OLED (128x64, I2C).
 
-  Wiring (both breakouts on the same I2C bus)
-    XIAO D4 (GPIO5) -> SDA   (DRV2605L)
-    XIAO D5 (GPIO6) -> SCL   (DRV2605L)
-    XIAO 3V3        -> VIN of the DRV2605L
-    XIAO GND        -> GND of the DRV2605L
+  Wiring (all I2C parts share the same two pins)
+    XIAO D4 (GPIO5) -> SDA   (DRV2605L, OLED)
+    XIAO D5 (GPIO6) -> SCL   (DRV2605L, OLED)
+    XIAO 3V3        -> VIN of the DRV2605L, VCC of the OLED
+    XIAO GND        -> GND of the DRV2605L, GND of the OLED
     Battery         -> XIAO BAT+ / BAT- pads (underside)
     Button          -> between D1 and D0 (D0 is driven LOW as the button's ground)
     Motor           -> DRV2605L OUT+/OUT-
 
-  Libraries: Adafruit DRV2605, ArduinoJson (v7), "WebSockets" by Markus Sattler
+  Libraries: Adafruit DRV2605, Adafruit SSD1306 (installs Adafruit GFX too), ArduinoJson (v7),
+             "WebSockets" by Markus Sattler
   Board: "XIAO_ESP32S3"
+
+  Button
+    Tap (release before 3 s)        : ask a question (photo of the question)
+    Hold 3 s ... release before 10 s: save this page to memory (3 fast ticks at 3 s = armed)
+    Hold 10 s                       : clear all saved pages (happens at 10 s, no need to release)
+  Serial Monitor: B = tap, P = save page, C = clear pages, S = power status
+
+  Haptic patterns
+    Board ready / question accepted : 1 short tick
+    Answer                          : N clicks (A=1 ... H=8), break, N clicks again
+    Retake / save failed            : 2 long
+    Error / camera not connected    : 4 quick short
+    Busy (job already running)      : 3 short
+    No Wi-Fi                        : 1 long + 4 short
+    Server unreachable              : 1 long + 6 short
+    Save armed (3 s into a hold)    : 3 very fast ticks
+    Page saved                      : short, long, short
+    Saved pages cleared             : ramps weak -> strong, strong 2 s, ramps back to weak
+
+  OLED screen: shows every answer ("Answer: C" + the AI's few-word reason), every error or
+  status with what went wrong, and "Thinking..." while a request is running.
 
   Battery saving:
     - Stays connected to the server over one WebSocket. A press goes up it and the result is
       pushed back down it the moment it's ready (no repeated secure connections, no polling).
-      If that connection is down, it falls back to the old HTTP request + polling.
+      If that connection is down, it falls back to HTTP.
     - CPU at 80 MHz (plenty for this board), Wi-Fi in max power-save while idle.
+    - OLED is off except while showing something (turns off after SCREEN_ON_MS).
     - Orange LED blinks briefly once every 10 s while on battery.
-
-  Haptic patterns
-    Press accepted      : 1 sharp tick
-    Answer              : N strong clicks (A=1 ... E=5), played twice
-    Retake              : 2 long (750 ms) buzzes
-    Busy (job running)  : 1 very long (1 s) buzz
-    Error / timeout     : 4 rapid short buzzes
 */
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <Wire.h>
 #include <Adafruit_DRV2605.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
 #include <ArduinoJson.h>
 #include <WebSocketsClient.h>
 
@@ -51,7 +69,12 @@ const char* DEVICE_KEY  = "change-me";                          // must match se
 #define BUTTON_PIN D1
 #define BUTTON_GND_PIN D0         // other side of the button; held LOW so it acts as ground
 #define MOTOR_IS_LRA false        // true for an LRA (linear) motor, false for ERM (coin/eccentric)
+#define OLED_ADDR 0x3C            // most 0.96" SSD1306 boards; some use 0x3D
 
+const uint32_t SAVE_HOLD_MS      = 3000;    // hold this long, then release = save page
+const uint32_t CLEAR_HOLD_MS     = 10000;   // hold this long = clear saved pages
+const uint32_t SCREEN_ON_MS      = 30000;   // OLED turns off this long after the last update
+const uint32_t SCROLL_MS         = 2000;    // long text scrolls one line this often
 const uint32_t RESULT_TIMEOUT_MS = 100000;  // a bit longer than server JOB_TIMEOUT_S
 const uint32_t POLL_MS           = 500;     // only used by the HTTP fallback
 const uint32_t ACCEPT_TIMEOUT_MS = 6000;    // wait this long for the server to accept a press
@@ -65,22 +88,24 @@ const int      ANSWER_REPEATS    = 2;
 // ------------------------------------------------------------ globals
 Adafruit_DRV2605  drv;
 bool haveHaptic = false;
+Adafruit_SSD1306 oled(128, 64, &Wire, -1);
+bool haveOled = false;
 WiFiClientSecure tls;          // HTTP fallback only
 WebSocketsClient bws;          // the always-open connection to the server
 String wsEvent;                // last event received ("accepted", "busy", "result", ...)
 String wsPayload;              // its full JSON
 
 // ------------------------------------------------------------ haptics
-// Every pattern is driven directly at full strength (real-time mode),
-// same as the hold-to-buzz test. Lower VIB_STRENGTH (0..0x7F) to soften everything.
+// Every pattern is driven directly (real-time mode). VIB_STRENGTH (0..0x7F) sets the strength.
 const uint8_t VIB_STRENGTH = 0x40;   // half strength (0x7F = max)
 
-// One buzz of `onMs` at full strength.
+void motor(uint8_t level) { if (haveHaptic) drv.setRealtimeValue(level); }
+
+// One buzz of `onMs`.
 void pulse(int onMs) {
-  if (!haveHaptic) { delay(onMs); return; }
-  drv.setRealtimeValue(VIB_STRENGTH);
+  motor(VIB_STRENGTH);
   delay(onMs);
-  drv.setRealtimeValue(0);
+  motor(0);
 }
 
 // `n` buzzes of `onMs`, with `gapMs` of stillness between them.
@@ -92,10 +117,26 @@ void pulses(int n, int onMs, int gapMs) {
 }
 
 // Every pattern is also printed, so the board works with nothing wired to it
-void hapticAck()     { Serial.println("[haptic] tick (accepted/ready)");      pulse(80); }
-void hapticRetake()  { Serial.println("[haptic] RETAKE (2 long buzzes)");     pulses(2, 750, 300); }
-void hapticBusy()    { Serial.println("[haptic] BUSY (1 very long buzz)");    pulse(1000); }
-void hapticError()   { Serial.println("[haptic] ERROR (4 rapid buzzes)");     pulses(4, 100, 120); }
+void hapticAck()       { Serial.println("[haptic] 1 short (ready / accepted)");  pulse(80); }
+void hapticRetake()    { Serial.println("[haptic] RETAKE (2 long)");             pulses(2, 750, 300); }
+void hapticBusy()      { Serial.println("[haptic] BUSY (3 short)");              pulses(3, 120, 150); }
+void hapticError()     { Serial.println("[haptic] ERROR (4 quick short)");       pulses(4, 100, 120); }
+void hapticNoWifi()    { Serial.println("[haptic] NO WI-FI (1 long + 4 short)"); pulse(700); delay(300); pulses(4, 120, 150); }
+void hapticNoServer()  { Serial.println("[haptic] SERVER UNREACHABLE (1 long + 6 short)"); pulse(700); delay(300); pulses(6, 120, 150); }
+void hapticSaveArmed() { Serial.println("[haptic] SAVE ARMED (3 fast ticks)");   pulses(3, 30, 50); }
+void hapticSaved()     { Serial.println("[haptic] PAGE SAVED (short, long, short)");
+                         pulse(120); delay(150); pulse(500); delay(150); pulse(120); }
+
+// Ramp weak -> strong over 1 s, hold strong 2 s, ramp back to weak over 1 s.
+void hapticCleared() {
+  Serial.println("[haptic] PAGES CLEARED (ramp up, hold, ramp down)");
+  const uint8_t weak = max(8, VIB_STRENGTH / 5);
+  for (int i = 0; i <= 50; i++) { motor(weak + (VIB_STRENGTH - weak) * i / 50); delay(20); }
+  motor(VIB_STRENGTH);
+  delay(2000);
+  for (int i = 50; i >= 0; i--) { motor(weak + (VIB_STRENGTH - weak) * i / 50); delay(20); }
+  motor(0);
+}
 
 void hapticAnswer(int index) {                       // 1-based
   Serial.printf("[haptic] ANSWER %c (%d clicks)\n", 'A' + index - 1, index);
@@ -103,6 +144,89 @@ void hapticAnswer(int index) {                       // 1-based
   for (int r = 0; r < ANSWER_REPEATS; r++) {
     pulses(index, 150, 350);                         // one clear click per letter
     if (r < ANSWER_REPEATS - 1) delay(2000);
+  }
+}
+
+// ------------------------------------------------------------ OLED screen
+// Top: a short title in large text (up to 10 characters, e.g. "Answer: C", "Retake").
+// Below: the detail (the AI's reason, or what went wrong), wrapped to 21 characters per line;
+// longer text scrolls. The screen turns off SCREEN_ON_MS after the last update.
+const int TEXT_COLS = 21, TEXT_ROWS = 5, MAX_LINES = 24;
+String screenTitle;
+String textLines[MAX_LINES];
+int textLineCount = 0, scrollTop = 0;
+uint32_t screenOnAt = 0, lastScroll = 0;
+bool screenOn = false;
+
+void wrapText(const String& text) {
+  textLineCount = 0;
+  String line, word;
+  String t = text + " ";
+  for (unsigned i = 0; i < t.length() && textLineCount < MAX_LINES; i++) {
+    char ch = t[i];
+    if (ch != ' ') { word += ch; continue; }
+    while (word.length() > (unsigned)TEXT_COLS) {                // very long word: split it
+      if (line.length()) { textLines[textLineCount++] = line; line = ""; }
+      if (textLineCount >= MAX_LINES) return;
+      textLines[textLineCount++] = word.substring(0, TEXT_COLS);
+      word = word.substring(TEXT_COLS);
+    }
+    if (!word.length()) continue;
+    if (line.length() + 1 + word.length() > (unsigned)TEXT_COLS && line.length()) {
+      textLines[textLineCount++] = line;
+      line = "";
+    }
+    if (line.length()) line += " ";
+    line += word;
+    word = "";
+  }
+  if (line.length() && textLineCount < MAX_LINES) textLines[textLineCount++] = line;
+}
+
+void drawScreen() {
+  if (!haveOled) return;
+  oled.clearDisplay();
+  oled.setTextColor(SSD1306_WHITE);
+  oled.setTextSize(2);
+  oled.setCursor(0, 0);
+  oled.print(screenTitle);
+  oled.setTextSize(1);
+  for (int r = 0; r < TEXT_ROWS && scrollTop + r < textLineCount; r++) {
+    oled.setCursor(0, 20 + r * 9);
+    oled.print(textLines[scrollTop + r]);
+  }
+  oled.display();
+}
+
+// Shows a title and a detail line on the screen (and in the Serial Monitor).
+void showScreen(const String& title, const String& detail) {
+  Serial.printf("[screen] %s | %s\n", title.c_str(), detail.c_str());
+  if (!haveOled) return;
+  screenTitle = title;
+  wrapText(detail);
+  scrollTop = 0;
+  oled.ssd1306_command(SSD1306_DISPLAYON);
+  drawScreen();
+  screenOn = true;
+  screenOnAt = lastScroll = millis();
+}
+
+void screenOff() {
+  if (!haveOled) return;
+  oled.clearDisplay();
+  oled.display();
+  oled.ssd1306_command(SSD1306_DISPLAYOFF);
+  screenOn = false;
+}
+
+// Called from loop(): scrolls long text and turns the screen off after SCREEN_ON_MS.
+void updateScreen() {
+  if (!screenOn) return;
+  if (millis() - screenOnAt >= SCREEN_ON_MS) { screenOff(); return; }
+  if (textLineCount > TEXT_ROWS && millis() - lastScroll >= SCROLL_MS) {
+    lastScroll = millis();
+    scrollTop = (scrollTop + 1 > textLineCount - TEXT_ROWS) ? 0 : scrollTop + 1;
+    drawScreen();
   }
 }
 
@@ -190,13 +314,28 @@ String waitForEvent(const char* a, const char* b, const char* c, uint32_t timeou
   return "";
 }
 
-// ------------------------------------------------------------ main action
+// ------------------------------------------------------------ main actions
 void playResult(JsonDocument& d) {
   const char* outcome = d["outcome"] | "error";
   int index = d["index"] | 0;
-  if (strcmp(outcome, "answer") == 0 && index >= 1) hapticAnswer(index);
-  else if (strcmp(outcome, "retake") == 0)          hapticRetake();
-  else                                              hapticError();
+  String reason = String((const char*)(d["reason"] | ""));
+  if (strcmp(outcome, "answer") == 0 && index >= 1) {
+    String title = String("Answer: ") + (const char*)(d["answer"] | "?");
+    String why = String((const char*)(d["why"] | ""));
+    if (d["used_pages"] | false) why += " (saved page)";
+    showScreen(title, why);
+    hapticAnswer(index);
+  } else if (strcmp(outcome, "saved") == 0) {
+    int n = d["pages"] | 0;
+    showScreen("Saved", String(n) + (n == 1 ? " page" : " pages") + " in memory");
+    hapticSaved();
+  } else if (strcmp(outcome, "retake") == 0) {
+    showScreen("Retake", reason.length() ? reason : String("try again"));
+    hapticRetake();
+  } else {
+    showScreen("Error", reason.length() ? reason : String("something went wrong"));
+    hapticError();
+  }
 }
 
 // HTTP fallback: poll GET /job/<id> until done.
@@ -205,7 +344,7 @@ void pollForResult(const String& id, uint32_t start) {
   while (millis() - start < RESULT_TIMEOUT_MS) {
     delay(POLL_MS);
     int code = httpRequest("GET", "/job/" + id, "", resp);
-    if (code == 404) { hapticError(); return; }   // job expired / vanished
+    if (code == 404) { showScreen("Error", "job lost on server"); hapticError(); return; }
     if (code != 200) continue;                    // transient network error: keep polling
     JsonDocument d;
     if (deserializeJson(d, resp)) continue;
@@ -214,34 +353,41 @@ void pollForResult(const String& id, uint32_t start) {
     playResult(d);
     return;
   }
+  showScreen("Error", "timed out waiting for answer");
   hapticError();  // local timeout
 }
 
-// Old path, used only when the WebSocket is down.
-void handlePressHttp(const String& body) {
+// Fallback path, used only when the WebSocket is down.
+void handleRequestHttp(const String& body) {
   Serial.println("(using HTTP fallback)");
   String resp;
   int code = httpRequest("POST", "/button", body, resp);
   Serial.printf("POST /button -> %d %s\n", code, resp.c_str());
-  if (code == 409) { hapticBusy(); return; }
-  if (code != 200) { hapticError(); return; }
+  if (code < 0)    { showScreen("No server", "can't reach the server"); hapticNoServer(); return; }
+  if (code == 409) { showScreen("Busy", "still working on the last one"); hapticBusy(); return; }
+  if (code == 503) { showScreen("No camera", "camera board not connected"); hapticError(); return; }
+  if (code != 200) { showScreen("Error", String("server said ") + code); hapticError(); return; }
   JsonDocument doc;
-  if (deserializeJson(doc, resp)) { hapticError(); return; }
+  if (deserializeJson(doc, resp)) { showScreen("Error", "bad server reply"); hapticError(); return; }
   String id = doc["job_id"] | "";
-  if (!id.length()) { hapticError(); return; }
+  if (!id.length()) { showScreen("Error", "bad server reply"); hapticError(); return; }
+  showScreen("Thinking", "reading...");
   hapticAck();
   pollForResult(id, millis());
 }
 
-void handlePress() {
-  digitalWrite(BATT_LED_PIN, HIGH);   // LED off during a press
-  if (!ensureWifi()) { hapticError(); return; }
+// mode: "question" (tap) or "save" (hold 3-10 s)
+void handleRequest(const char* mode) {
+  digitalWrite(BATT_LED_PIN, HIGH);   // LED off during a request
+  Serial.printf("--- %s ---\n", strcmp(mode, "save") == 0 ? "save page" : "question");
+  bool saving = strcmp(mode, "save") == 0;
+  if (!ensureWifi()) { showScreen("No Wi-Fi", "can't join any listed network"); hapticNoWifi(); return; }
   WiFi.setSleep(WIFI_PS_MIN_MODEM);    // quicker radio while waiting for the answer
 
-  String body = "{\"event\":\"press\"}";
+  String body = String("{\"event\":\"press\",\"mode\":\"") + mode + "\"}";
 
   if (!bws.isConnected()) {
-    handlePressHttp(body);
+    handleRequestHttp(body);
   } else {
     uint32_t start = millis();
     wsEvent = "";
@@ -251,17 +397,20 @@ void handlePress() {
                   (unsigned long)(millis() - start));
 
     if (ev == "busy") {
+      showScreen("Busy", "still working on the last one");
       hapticBusy();
     } else if (ev == "camera_offline") {
-      Serial.println("camera board is not connected to the server");
+      showScreen("No camera", "camera board not connected");
       hapticError();
     } else if (ev != "accepted") {
-      hapticError();
+      showScreen("No server", "server didn't answer");
+      hapticNoServer();                 // connected, but the server didn't answer
     } else {
       JsonDocument acc;
       deserializeJson(acc, wsPayload);
       String id = acc["job_id"] | "";
       wsEvent = "";
+      showScreen("Thinking", saving ? "saving this page..." : "reading the question...");
       hapticAck();
       String r = waitForEvent("result", nullptr, nullptr, RESULT_TIMEOUT_MS - (millis() - start));
       if (r == "result") {
@@ -274,12 +423,39 @@ void handlePress() {
         Serial.println("connection dropped while waiting; checking over HTTP");
         pollForResult(id, start);
       } else {
+        showScreen("Error", "timed out waiting for answer");
         hapticError();  // timed out
       }
     }
     wsEvent = "";
   }
   WiFi.setSleep(WIFI_PS_MAX_MODEM);    // back to deepest Wi-Fi power save
+}
+
+// Hold 10 s: forget all saved pages on the server.
+void handleClear() {
+  digitalWrite(BATT_LED_PIN, HIGH);
+  Serial.println("--- clear saved pages ---");
+  if (!ensureWifi()) { showScreen("No Wi-Fi", "can't join any listed network"); hapticNoWifi(); return; }
+  bool ok = false;
+  if (bws.isConnected()) {
+    wsEvent = "";
+    bws.sendTXT("{\"event\":\"clear\"}");
+    if (waitForEvent("cleared", nullptr, nullptr, ACCEPT_TIMEOUT_MS) == "cleared") {
+      JsonDocument d;
+      deserializeJson(d, wsPayload);
+      Serial.printf("cleared %d saved page(s)\n", (int)(d["count"] | 0));
+      ok = true;
+    }
+    wsEvent = "";
+  } else {
+    String resp;
+    int code = httpRequest("POST", "/pages/clear", "{}", resp);
+    Serial.printf("POST /pages/clear -> %d %s\n", code, resp.c_str());
+    ok = (code == 200);
+  }
+  if (ok) { showScreen("Cleared", "saved pages erased"); hapticCleared(); }
+  else    { showScreen("No server", "couldn't clear pages"); hapticNoServer(); }
 }
 
 // ------------------------------------------------------------ power status
@@ -327,6 +503,40 @@ void checkPower() {
   if (usb != lastUsb) { lastUsb = usb; printUsbPower(); }
 }
 
+// ------------------------------------------------------------ button gestures
+// Tap = question. Hold 3 s (3 fast ticks) then release = save page. Hold 10 s = clear.
+void checkButton() {
+  static int raw = HIGH, stable = HIGH;
+  static uint32_t rawChangedAt = 0, downAt = 0;
+  static bool armed = false, clearedThisHold = false;
+
+  int s = digitalRead(BUTTON_PIN);
+  if (s != raw) { raw = s; rawChangedAt = millis(); }
+  if (raw != stable && millis() - rawChangedAt >= 30) {     // 30 ms debounce
+    stable = raw;
+    if (stable == LOW) {                                     // pressed
+      downAt = millis();
+      armed = false;
+      clearedThisHold = false;
+    } else {                                                 // released
+      uint32_t held = millis() - downAt;
+      if (!clearedThisHold) {
+        if (held >= SAVE_HOLD_MS) handleRequest("save");
+        else                      handleRequest("question");
+      }
+      raw = stable = digitalRead(BUTTON_PIN);                // resync after the blocking request
+      rawChangedAt = millis();
+    }
+    return;
+  }
+
+  if (stable == LOW) {                                       // still holding
+    uint32_t held = millis() - downAt;
+    if (!armed && held >= SAVE_HOLD_MS) { armed = true; hapticSaveArmed(); }
+    if (!clearedThisHold && held >= CLEAR_HOLD_MS) { clearedThisHold = true; handleClear(); }
+  }
+}
+
 // ------------------------------------------------------------ setup / loop
 void setup() {
   Serial.begin(115200);
@@ -345,6 +555,14 @@ void setup() {
     drv.setRealtimeValue(0);              // motor off
   } else {
     Serial.println("DRV2605L not found");
+  }
+
+  haveOled = oled.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR, true, false);  // I2C already started above
+  if (haveOled) {
+    Serial.println("OLED found");
+    showScreen("Starting", "connecting to Wi-Fi...");
+  } else {
+    Serial.println("OLED not found (screen text will only print here)");
   }
 
   setCpuFrequencyMhz(CPU_MHZ);   // this board does very little computing
@@ -366,14 +584,15 @@ void setup() {
   bws.setReconnectInterval(3000);
   bws.enableHeartbeat(20000, 5000, 2);   // ping every 20 s; reconnect if 2 pongs are missed
 
+  showScreen("Ready", WiFi.status() == WL_CONNECTED ? "tap = question, hold 3 s = save page"
+                                                     : "no Wi-Fi yet, still trying");
   hapticAck();  // "ready"
-  Serial.println("Ready. Press the button, or type B + Enter here to simulate a press.");
-  Serial.println("Type S for power status (USB or battery).");
+  Serial.println("Ready. Tap = question, hold 3-10 s = save page, hold 10 s = clear pages.");
+  Serial.println("Serial Monitor: B = question, P = save page, C = clear pages, S = power status.");
 }
 
 void loop() {
-  static int last = HIGH;
-  static uint32_t lastChange = 0, lastWifiTry = 0;
+  static uint32_t lastWifiTry = 0;
 
   // Reconnect Wi-Fi if it dropped (at most every 5 s, so a dead network doesn't hog the board)
   if (WiFi.status() != WL_CONNECTED && millis() - lastWifiTry > 5000) {
@@ -381,26 +600,19 @@ void loop() {
     if (ensureWifi()) WiFi.setSleep(WIFI_PS_MAX_MODEM);
   }
   bws.loop();
+  checkButton();
 
-  int s = digitalRead(BUTTON_PIN);
-  if (s != last && millis() - lastChange > 50) {   // 50 ms debounce
-    lastChange = millis();
-    last = s;
-    if (s == LOW) handlePress();  // blocks until result: presses meanwhile are ignored
-  }
-
-  // Simulated press: type B (or b) in the Serial Monitor and hit Enter
   while (Serial.available()) {
     char c = Serial.read();
-    if (c == 'B' || c == 'b') {
-      Serial.println("--- simulated button press ---");
-      handlePress();
-      while (Serial.available()) Serial.read();  // ignore anything typed while busy
-    } else if (c == 'S' || c == 's') {
-      printUsbPower();
-    }
+    if (c == 'B' || c == 'b')      handleRequest("question");
+    else if (c == 'P' || c == 'p') handleRequest("save");
+    else if (c == 'C' || c == 'c') handleClear();
+    else if (c == 'S' || c == 's') printUsbPower();
+    else continue;
+    while (Serial.available()) Serial.read();  // ignore anything typed while busy
   }
   checkPower();
   updateBatteryLed();
+  updateScreen();
   delay(10);   // let the CPU idle between checks
 }
