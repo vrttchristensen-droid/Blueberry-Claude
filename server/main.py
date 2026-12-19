@@ -16,10 +16,19 @@ Flow
   5. The result is pushed to the button board as {"event":"result",...} and the job closes.
      (If the button isn't connected, GET /job/{id} returns it and closes the job instead.)
 
+Saved pages ("hold to save"):
+  - A press with "mode":"save" photographs a page (same camera burst). The sharpest photo is
+    transcribed once (text + a short description of any pictures) and kept in memory.
+  - While any page is saved, every question is answered with those pages as context, and the
+    result carries "display": true and a supporting "quote" for the button board's screen
+    (those answers are shown on the screen, not buzzed).
+  - {"event":"clear"} (or POST /pages/clear) forgets them; they also expire after PAGE_TTL_MIN.
+
 The older HTTP upload endpoints (/camera/{id}/image|submit|fail) still work.
 Only one job exists at a time. Run with ONE worker: state is in memory.
 """
 import asyncio
+import unicodedata
 import base64
 import json
 import logging
@@ -59,6 +68,9 @@ IMAGES_EXPECTED = 4
 MAX_IMAGE_BYTES = 3_000_000
 VALID = "ABCDEFGH"
 WS_HEADER = 11  # binary image message: 1 byte rank + 10 byte job id
+PAGE_TTL_MIN = float(os.environ.get("PAGE_TTL_MIN", "15"))   # saved pages expire after this idle time
+MAX_PAGES = int(os.environ.get("MAX_PAGES", "10"))            # oldest page is dropped past this
+TRANSCRIBE_MAX_TOKENS = max(MAX_TOKENS, 8000)                 # room for thinking + a full page of text
 
 PROMPT = """This photo shows one or more multiple-choice questions on paper or a screen.
 
@@ -84,11 +96,63 @@ reads, and treat the page as upright. "Top" below means the top of the page as t
 5. If the chosen question or its options are too blurry, cut off, or obscured to read
    with confidence, answer UNCLEAR. Do not guess.
 
-Reply with exactly one line and nothing else:
+"""
+REPLY_SINGLE = """Reply with exactly one line and nothing else:
 ANSWER: <letter>
 for example "ANSWER: C", or "ANSWER: UNCLEAR"."""
+PROMPT_BODY = PROMPT
+PROMPT = PROMPT_BODY + REPLY_SINGLE   # used when no pages are saved (unchanged from before)
+
+# Used when pages are saved: the transcribed pages go first, then the same instructions.
+CONTEXT_INTRO = """Earlier, these pages were photographed and transcribed from the book or document
+that the questions are about. The question in this photo may be about them: use them, together
+with the question's own text, to work out the answer.
+
+"""
+CONTEXT_OUTRO = """
+"""
+REPLY_WITH_QUOTE = """Reply with exactly two lines and nothing else:
+ANSWER: <letter>
+QUOTE: <the one short sentence from the saved pages (or the question) that best supports the answer>
+for example:
+ANSWER: C
+QUOTE: George climbed up the tall ladder to reach the paint.
+If the answer is UNCLEAR, write "QUOTE: none"."""
+
+TRANSCRIBE_PROMPT = """This photo shows a page of a book or document. The camera is hand-held, so the
+photo may be rotated by any angle; work out which way the text reads.
+
+Transcribe ALL of the text on the page exactly, in reading order. Then add a line "PICTURES:"
+and briefly describe any pictures or illustrations: who is in them, what they are doing, and
+where. Write nothing else.
+
+If there is no readable page in the photo, or it is too blurry to read, reply with only the
+word UNREADABLE."""
 FINAL_RE = re.compile(r"ANSWER\s*[:=\-]?\s*(UNCLEAR|[A-H])\b", re.IGNORECASE)
 BARE_RE = re.compile(r"^\(?([A-H])\)?\.?$")
+QUOTE_RE = re.compile(r"QUOTE\s*[:=\-]\s*(.+)", re.IGNORECASE)
+
+
+def build_prompt(context: str | None) -> str:
+    if not context:
+        return PROMPT
+    return CONTEXT_INTRO + context + CONTEXT_OUTRO + "\n" + PROMPT_BODY + REPLY_WITH_QUOTE
+
+
+def to_ascii(text: str) -> str:
+    """The button board's screen font is plain ASCII: swap curly quotes/dashes, drop the rest."""
+    for a, b in (("\u2018", "'"), ("\u2019", "'"), ("\u201c", '"'), ("\u201d", '"'),
+                 ("\u2013", "-"), ("\u2014", "-"), ("\u2026", "...")):
+        text = text.replace(a, b)
+    return unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode()
+
+
+def parse_quote(text: str) -> str:
+    hits = QUOTE_RE.findall(text)
+    if not hits:
+        return ""
+    q = to_ascii(hits[-1]).strip().strip('"').strip()
+    return "" if q.lower() in ("none", "n/a", "") else q[:240]
 
 
 def parse_answer(text: str) -> str:
@@ -109,7 +173,26 @@ camera_ws: WebSocket | None = None  # the camera board's live connection
 button_ws: WebSocket | None = None  # the button board's live connection (results are pushed down it)
 _bg: set = set()                    # keep references to small background tasks
 # The most recent job's photos and AI replies, for the /debug page (kept in memory only)
-last_debug: dict = {"job_id": None, "created": None, "images": {}, "replies": {}, "result": None}
+last_debug: dict = {"job_id": None, "created": None, "images": {}, "replies": {}, "result": None,
+                    "mode": None}
+saved_pages: list = []   # [{"text", "saved_at", "last_used", "job_id"}], oldest first
+
+
+def _prune_pages() -> None:
+    """Drop all saved pages once they've gone unused for PAGE_TTL_MIN."""
+    if saved_pages and time.time() - max(p["last_used"] for p in saved_pages) > PAGE_TTL_MIN * 60:
+        log.info("saved pages expired (%d)", len(saved_pages))
+        saved_pages.clear()
+
+
+def _pages_context() -> str | None:
+    _prune_pages()
+    if not saved_pages:
+        return None
+    now = time.time()
+    for p in saved_pages:
+        p["last_used"] = now
+    return "\n\n".join(f"=== SAVED PAGE {i} ===\n{p['text']}" for i, p in enumerate(saved_pages, 1))
 
 
 # ---------------------------------------------------------------- helpers
@@ -122,7 +205,8 @@ def _votes_list(j: dict) -> list:
     return [j["votes"][k] for k in sorted(j["votes"])]
 
 
-def _finish_locked(outcome: str, reason: str | None = None, answer: str | None = None) -> None:
+def _finish_locked(outcome: str, reason: str | None = None, answer: str | None = None,
+                   **extra) -> None:
     """Mark the active job done and stop any reads still running. Caller must hold `lock`."""
     me = asyncio.current_task()
     for t in job["tasks"]:
@@ -132,11 +216,13 @@ def _finish_locked(outcome: str, reason: str | None = None, answer: str | None =
         status="done",
         done_at=time.time(),
         result={
-            "outcome": outcome,                       # "answer" | "retake" | "error"
+            "outcome": outcome,                       # "answer" | "saved" | "retake" | "error"
             "answer": answer,                         # "A".."H" or None
             "index": VALID.index(answer) + 1 if answer else 0,  # 1-based buzz count
+            "display": False,                         # True: show on the screen instead of buzzing
             "reason": reason,
             "votes": _votes_list(job),
+            **extra,
         },
     )
     log.info("job %s done in %.1f s: %s", job["id"], job["done_at"] - job["created"], job["result"])
@@ -169,7 +255,7 @@ async def _push_result(job_id: str) -> None:
         log.info("job %s result pushed to button; closed", job_id)
 
 
-async def _create_job(battery_pct) -> tuple[int, dict]:
+async def _create_job(battery_pct, mode: str = "question") -> tuple[int, dict]:
     """Shared by POST /button and the button WebSocket. Returns (http_status, body)."""
     global job
     async with lock:
@@ -196,9 +282,16 @@ async def _create_job(battery_pct) -> tuple[int, dict]:
             "expected": None,            # set when the camera says it's done sending
             "tasks": [],
             "battery_pct": battery_pct,
+            "mode": mode,                # "question" or "save"
+            "context": _pages_context() if mode == "question" else None,
+            "quotes": {},                # rank -> supporting quote (saved-page questions)
+            "images": {},                # rank -> jpeg (save mode)
+            "save_started": False,
         }
-        last_debug.update(job_id=new_id, created=job["created"], images={}, replies={}, result=None)
-        log.info("job %s created and sent to camera (battery %s%%)", new_id, battery_pct)
+        last_debug.update(job_id=new_id, created=job["created"], images={}, replies={}, result=None,
+                          mode=mode)
+        log.info("job %s (%s) created and sent to camera (battery %s%%, %d saved pages)",
+                 new_id, mode, battery_pct, len(saved_pages))
         return 200, {"job_id": new_id}
 
 
@@ -231,7 +324,12 @@ def _decide_locked(j: dict) -> None:
     counts = Counter(v for v in j["votes"].values() if v != "UNCLEAR")
     best, n = counts.most_common(1)[0] if counts else (None, 0)
     if n >= REQUIRED_AGREEMENT:
-        _finish_locked("answer", answer=best)
+        if j["context"]:
+            quote = next((j["quotes"][r] for r in sorted(j["quotes"])
+                          if j["votes"].get(r) == best and j["quotes"][r]), "")
+            _finish_locked("answer", answer=best, display=True, quote=quote)
+        else:
+            _finish_locked("answer", answer=best)
         return
     expected = j["expected"] if j["expected"] is not None else IMAGES_EXPECTED
     remaining = expected - len(j["votes"])
@@ -239,10 +337,10 @@ def _decide_locked(j: dict) -> None:
         _finish_locked("retake", reason=f"agreement below {REQUIRED_AGREEMENT}/{expected}")
 
 
-async def _ask(model: str, jpeg: bytes):
+async def _ask(model: str, jpeg: bytes, prompt: str = PROMPT, max_tokens: int = MAX_TOKENS):
     return await client.messages.create(
         model=model,
-        max_tokens=MAX_TOKENS,  # room for thinking + the answer line
+        max_tokens=max_tokens,  # room for thinking + the reply
         extra_body={"output_config": {"effort": EFFORT}} if EFFORT else None,
         messages=[{
             "role": "user",
@@ -250,36 +348,43 @@ async def _ask(model: str, jpeg: bytes):
                 {"type": "image", "source": {
                     "type": "base64", "media_type": "image/jpeg",
                     "data": base64.b64encode(jpeg).decode()}},
-                {"type": "text", "text": PROMPT},
+                {"type": "text", "text": prompt},
             ],
         }],
     )
 
 
-async def read_one(jpeg: bytes, job_id: str | None = None, rank: int | None = None) -> str:
-    """Ask the vision model about one image. Returns one letter 'A'..'H' or 'UNCLEAR'."""
-    t0 = time.time()
-    msg = await _ask(MODEL, jpeg)
-    via = ""
+async def _ask_with_fallback(jpeg: bytes, prompt: str, max_tokens: int = MAX_TOKENS):
+    msg = await _ask(MODEL, jpeg, prompt, max_tokens)
     if msg.stop_reason == "refusal" and FALLBACK_MODEL and FALLBACK_MODEL != MODEL:
         log.warning("%s declined this photo; re-reading with %s", MODEL, FALLBACK_MODEL)
-        msg = await _ask(FALLBACK_MODEL, jpeg)
-        via = f" [via fallback {FALLBACK_MODEL}]"
+        return await _ask(FALLBACK_MODEL, jpeg, prompt, max_tokens), f" [via fallback {FALLBACK_MODEL}]"
+    return msg, ""
+
+
+async def read_one(jpeg: bytes, job_id: str | None = None, rank: int | None = None,
+                   context: str | None = None) -> tuple[str, str]:
+    """Ask the vision model about one image. Returns (letter 'A'..'H' or 'UNCLEAR', quote).
+    The quote is only asked for when saved pages are given as context."""
+    t0 = time.time()
+    msg, via = await _ask_with_fallback(jpeg, build_prompt(context))
     text = "".join(b.text for b in msg.content if b.type == "text").strip()
     if not text:   # e.g. thinking used up max_tokens, or a refusal: say so instead of a blank
         log.warning("model returned no answer text (stop_reason=%s)", msg.stop_reason)
         text = f"(no answer text; stop_reason={msg.stop_reason})"
     ans = parse_answer(text)
+    quote = parse_quote(text) if context else ""
     text += via
     log.info("image read in %.1f s: %r -> %s", time.time() - t0, text[:80], ans)
     if job_id is not None and last_debug["job_id"] == job_id:
         last_debug["replies"][rank] = {"text": text, "vote": ans, "secs": round(time.time() - t0, 1)}
-    return ans
+    return ans, quote
 
 
 async def analyze_one(job_id: str, rank: int, jpeg: bytes) -> None:
     try:
-        vote = await read_one(jpeg, job_id, rank)
+        ctx = job["context"] if job is not None and job["id"] == job_id else None
+        vote, quote = await read_one(jpeg, job_id, rank, ctx)
     except asyncio.CancelledError:
         if last_debug["job_id"] == job_id:
             last_debug["replies"].setdefault(rank, {"text": "(not needed: answer already decided)",
@@ -287,14 +392,52 @@ async def analyze_one(job_id: str, rank: int, jpeg: bytes) -> None:
         return
     except Exception as e:
         log.error("vision call failed: %r", e)
-        vote = "UNCLEAR"
+        vote, quote = "UNCLEAR", ""
         if last_debug["job_id"] == job_id:
             last_debug["replies"][rank] = {"text": f"AI call failed: {e!r}"[:300], "vote": vote, "secs": None}
     async with lock:
         if job is None or job["id"] != job_id or job["status"] == "done":
             return
         job["votes"][rank] = vote
+        job["quotes"][rank] = quote
         _decide_locked(job)
+
+
+async def transcribe_page(job_id: str, rank: int, jpeg: bytes) -> None:
+    """Save mode: transcribe one page photo and keep it in memory."""
+    t0 = time.time()
+    try:
+        msg, via = await _ask_with_fallback(jpeg, TRANSCRIBE_PROMPT, TRANSCRIBE_MAX_TOKENS)
+        text = "".join(b.text for b in msg.content if b.type == "text").strip()
+        if not text:
+            text = f"(no text; stop_reason={msg.stop_reason})"
+    except asyncio.CancelledError:
+        return
+    except Exception as e:
+        log.error("transcription failed: %r", e)
+        text, via = f"AI call failed: {e!r}"[:300], ""
+    readable = (len(text) >= 15 and not text.upper().startswith("UNREADABLE")
+                and not text.startswith("(no text") and not text.startswith("AI call failed"))
+    log.info("page transcribed in %.1f s (%d chars, readable=%s)", time.time() - t0, len(text), readable)
+    if last_debug["job_id"] == job_id:
+        last_debug["replies"][rank] = {"text": text + via, "vote": "saved" if readable else "unreadable",
+                                       "secs": round(time.time() - t0, 1)}
+    async with lock:
+        if job is None or job["id"] != job_id or job["status"] == "done":
+            return
+        if not readable:
+            _finish_locked("retake", reason="page unreadable")
+            return
+        now = time.time()
+        saved_pages.append({"text": text, "saved_at": now, "last_used": now, "job_id": job_id})
+        while len(saved_pages) > MAX_PAGES:
+            saved_pages.pop(0)
+        _finish_locked("saved", pages=len(saved_pages))
+
+
+def _start_transcribe_locked(j: dict, rank: int) -> None:
+    j["save_started"] = True
+    j["tasks"].append(asyncio.create_task(transcribe_page(j["id"], rank, j["images"][rank])))
 
 
 def _add_image_locked(j: dict, rank: int, data: bytes) -> str | None:
@@ -315,6 +458,11 @@ def _add_image_locked(j: dict, rank: int, data: bytes) -> str | None:
     if j["first_image_at"] is None:
         j["first_image_at"] = time.time()
         log.info("job %s first photo after %.1f s", j["id"], j["first_image_at"] - j["created"])
+    if j["mode"] == "save":
+        j["images"][rank] = data
+        if rank == 0 and not j["save_started"]:      # rank 0 = the sharpest photo
+            _start_transcribe_locked(j, 0)
+        return None
     task = asyncio.create_task(analyze_one(j["id"], rank, data))
     j["tasks"].append(task)
     return None
@@ -326,6 +474,12 @@ def _submit_locked(j: dict) -> None:
         return
     j["expected"] = len(j["received"])
     log.info("job %s: camera sent %d photos", j["id"], j["expected"])
+    if j["mode"] == "save":
+        if not j["images"]:
+            _finish_locked("retake", reason="no page photo received")
+        elif not j["save_started"]:                  # sharpest photo didn't arrive: use the best one that did
+            _start_transcribe_locked(j, min(j["images"]))
+        return
     if j["expected"] < REQUIRED_AGREEMENT:
         _finish_locked("retake", reason=f"only {j['expected']} images received")
         return
@@ -357,8 +511,10 @@ async def debug_page(key: str | None = None):
                        f"{' ' + esc(str(r.get('answer'))) if r.get('answer') else ''}"
                        f"{' (' + esc(str(r.get('reason'))) + ')' if r.get('reason') else ''}"
                        f" in {r.get('seconds')} s")
-        body = (f"<p>Job <code>{esc(d['job_id'])}</code>, {ago} s ago. Model: <code>{esc(MODEL)}</code><br>"
-                f"Result: {summary}</p>")
+        body = (f"<p>Job <code>{esc(d['job_id'])}</code> ({esc(str(d.get('mode')))}), {ago} s ago. "
+                f"Model: <code>{esc(MODEL)}</code><br>Result: {summary}"
+                f"{'<br>Screen quote: &ldquo;' + esc(str(r.get('quote'))) + '&rdquo;' if r and r.get('quote') else ''}"
+                f"</p>")
         for rank in sorted(d["images"]):
             rep = d["replies"].get(rank, {"text": "(still reading)", "vote": "", "secs": None})
             size_kb = len(d["images"][rank]) // 1024
@@ -369,6 +525,13 @@ async def debug_page(key: str | None = None):
                      f"{took}, {size_kb} KB</figcaption>"
                      f"<a href='/debug/img/{rank}?key={esc(key)}'>"
                      f"<img src='/debug/img/{rank}?key={esc(key)}' alt='photo {rank + 1}'></a></figure>")
+    _prune_pages()
+    body += f"<h2>Saved pages ({len(saved_pages)})</h2>"
+    if not saved_pages:
+        body += "<p>None. Hold the button 3&ndash;10 s to save a page.</p>"
+    for i, p in enumerate(saved_pages, 1):
+        body += (f"<figure><figcaption>Page {i}, saved {int(time.time() - p['saved_at'])} s ago</figcaption>"
+                 f"<pre style='white-space:pre-wrap;margin:6px 0 0'>{esc(p['text'])}</pre></figure>")
     page = f"""<!doctype html><html><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1"><title>Last press</title>
 <style>body{{font-family:system-ui,sans-serif;margin:16px;background:#f6f6f6;color:#111}}
@@ -396,6 +559,7 @@ async def health():
         _expire_locked()
         return {"ok": True, "camera_connected": camera_ws is not None,
                 "button_connected": button_ws is not None, "model": MODEL,
+                "pages_saved": (_prune_pages(), len(saved_pages))[1],
                 "active_job": None if job is None else
                 {"id": job["id"], "status": job["status"]}}
 
@@ -408,16 +572,33 @@ async def button(request: Request, x_device_key: str | None = Header(None)):
         body = await request.json()
     except Exception:
         body = {}
-    status, out = await _create_job(body.get("battery_pct"))
+    mode = body.get("mode") if body.get("mode") in ("question", "save") else "question"
+    status, out = await _create_job(body.get("battery_pct"), mode)
     if status != 200:
         raise HTTPException(status, out)
     return out
 
 
+def _clear_pages() -> int:
+    n = len(saved_pages)
+    saved_pages.clear()
+    log.info("saved pages cleared (%d)", n)
+    return n
+
+
+@app.post("/pages/clear")
+async def pages_clear(x_device_key: str | None = Header(None)):
+    """Button board (fallback path): forget all saved pages."""
+    check_key(x_device_key)
+    async with lock:
+        return {"cleared": _clear_pages()}
+
+
 @app.websocket("/button/ws")
 async def button_socket(ws: WebSocket):
-    """Button board keeps this open. It sends {"event":"press"}; the server answers
-    {"event":"accepted"|"busy"|"camera_offline"} at once and {"event":"result",...} when done."""
+    """Button board keeps this open. It sends {"event":"press","mode":"question"|"save"}; the
+    server answers {"event":"accepted"|"busy"|"camera_offline"} at once and
+    {"event":"result",...} when done. {"event":"clear"} -> {"event":"cleared","count":n}."""
     global button_ws
     if not DEVICE_KEY or ws.headers.get("x-device-key") != DEVICE_KEY:
         await ws.close(code=1008)
@@ -442,9 +623,15 @@ async def button_socket(ws: WebSocket):
                 msg = json.loads(text)
             except json.JSONDecodeError:
                 continue
+            if msg.get("event") == "clear":
+                async with lock:
+                    n = _clear_pages()
+                await ws.send_json({"event": "cleared", "count": n})
+                continue
             if msg.get("event") != "press":
                 continue
-            status, out = await _create_job(msg.get("battery_pct"))
+            mode = msg.get("mode") if msg.get("mode") in ("question", "save") else "question"
+            status, out = await _create_job(msg.get("battery_pct"), mode)
             if status == 200:
                 await ws.send_json({"event": "accepted", "job_id": out["job_id"]})
             elif status == 409:
